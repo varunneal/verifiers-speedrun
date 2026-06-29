@@ -238,35 +238,78 @@ GPU lives behind a tool, not under the agent's shell. The agent can't smoke-test
 every GPU touch goes through one heavyweight tool with a submission counter. **This
 conflicts with the "maximum experimentation freedom" goal.**
 
-### Key framework fact
+### Key framework fact — runtimes are interoperable by config (verified)
 
-**v1's `Runtime` abstraction already supports GPU.** `modal` and `prime` runtimes take a
-`gpu` spec (e.g. `"H100"`, `"A100:2"`), and tasks can request `resources.gpu`. The harness
-*itself* runs inside a runtime. So the harness can run **directly on a GPU box**, and the
-agent's `bash` tool then runs `torchrun` directly — no custom dispatch tool needed for
-experimentation.
+**v1's `Runtime` is a backend-agnostic contract; the concrete backend is one config
+field.** The harness and taskset depend *only* on the abstract `Runtime` (`start`/`stop`/
+`cleanup`, `run`/`run_background`, `run_uv_script`, `read`/`write`, `expose`). `env.py`
+selects the runtime purely from `--harness.runtime.type` (or toml
+`runtime = { type = ... }`); harness/taskset code never changes. There are **exactly four
+backends**, all with a `gpu` knob:
 
-### [DECISION] Decouple experimentation from submission
+| backend | where | GPU | local-testable | provisioning |
+| --- | --- | --- | --- | --- |
+| `subprocess` | your machine | needs local GPU | yes | none |
+| `docker` | local container | `--gpus` (needs nvidia-container-toolkit) | yes (local GPU) | none |
+| `prime` | remote sandbox | `gpu_type`/`gpu_count` | no (needs creds/capacity) | auto, **fresh per rollout**, 24h cap |
+| `modal` | remote function | `gpu` spec | no | auto, per rollout |
 
-- **Experimentation:** run the harness in a **GPU-equipped runtime** (prime sandbox with
-  `gpu="H100"`, or a plain H100 node we exec into, or a SLURM-fronted cluster). The agent
-  gets bash + GPU and runs whatever it wants, as many smoke tests as it wants. This is the
-  "researcher with a workstation" experience the brief wants.
-- **Submission:** a **separate, system-controlled, tamper-proof path** (a `submit` MCP
-  tool or a sealed runner) that takes the agent's script, runs it in a clean room under the
-  frozen val/timing scaffold, and emits a **signed** artifact. The submission *budget*
-  lives here, not on experimentation.
+So **`modal ↔ prime ↔ docker ↔ subprocess` is a one-line config swap with identical
+training code/env** — genuine, by-design interoperability. This is the boon.
 
-**[DECISION — leaning, not final] Prefer the v1 `prime` GPU runtime over bespoke Modal
-plumbing**, because it's native to the framework (one less moving part than a separately
-deployed Modal app), and it gives the agent a real shell on the GPU. SLURM/sbatch is a
-fine alternative if we're targeting an owned cluster; plain `exec` on a dedicated H100 is
-the simplest possible thing and good for early iteration. Modal stays viable but the
-deploy-and-lookup dance is the friction the brief is reacting to. **This needs a concrete
-choice before Phase 1 of the rework** — see open questions.
+**Three caveats (all confirmed by reading the source):**
 
-Whatever the backend: experimentation freedom and submission rigor are *independent* of
-it. The frozen-runner + signing design works on any runtime.
+1. **No SLURM backend.** Only the four above. A SLURM/sbatch runtime is *pluggable* — write
+   a `Runtime` subclass implementing the ~8-method contract — but it does **not** exist.
+   Real work item; do it only if we target an owned cluster.
+2. **The current env throws the interop away.** `modal_run_training` is a bespoke tool
+   calling a *separately-deployed* Modal app via `modal.Function.from_name` — it **bypasses
+   the Runtime layer** and is hardcoded to Modal, so it gets zero interop. **Interop is only
+   "free" if GPU execution is routed through the Runtime abstraction**, not a hand-rolled
+   tool. That's the design change, not a config flip.
+3. **Per-rollout provisioning, no reuse knob.** `prime`/`modal` spin up a fresh sandbox/
+   function on `runtime.start()` and tear it down on `stop()`; there's no "reuse one
+   persistent box." Fresh-box-per-run is a *feature* for submission tamper-proofing
+   (clean room) but costs provisioning time, and means holding a GPU for an entire
+   think-heavy rollout is wasteful.
+
+### Testing story (your stated pain)
+
+Modal really is easier for "just run the baseline" (invoke a deployed function) vs prime
+(provision a sandbox: creds/capacity/region). This is **independent of the interop** above.
+For *local, no-remote* testing use `subprocess` or `docker --gpus` — both need a local GPU;
+with no local GPU, remote is mandatory regardless of backend. The fix is exactly the
+backend-as-config design: don't commit to one backend.
+
+### [DECISION] Backend-agnostic, routed through the Runtime; default modal-dev / prime-prod
+
+- **Don't hardcode a backend.** Make the GPU backend a single config knob and route all GPU
+  execution through the v1 `Runtime` (drop the bespoke `modal.Function.from_name` path).
+  Then: **`modal` for dev/testing** (resolves the "just run the baseline" pain),
+  **`prime` for prod**, **`docker`/`subprocess` for local-GPU dev** — same code path.
+  (Supersedes the earlier "prefer prime" lean: we don't have to choose, and shouldn't.)
+- **SLURM** stays a *possible* future `Runtime` subclass, not a near-term assumption.
+
+### [DECISION] Decouple experimentation from submission, GPU behind a per-run runtime
+
+Two ways the GPU can be wired; pick the second:
+
+- *(A) Harness runs IN a GPU runtime* (`--harness.runtime.type prime --harness.runtime.gpu
+  H100`): agent gets raw bash on the H100 — max freedom — but **holds a GPU for the whole
+  rollout** (idle while it reads logs / thinks / edits) and re-provisions per rollout.
+  Expensive.
+- **(B) Harness runs cheap (subprocess/CPU); GPU lives behind a per-run tool** that spins up
+  a backend-selected `Runtime`, writes the script + frozen runner into it, runs `torchrun`,
+  collects the signed artifact, and tears down. GPU is held *only during a run*; backend is
+  one config knob; each run is a clean room (great for tamper-proof submission).
+
+Give the agent **two paths over (B)**: an **unlimited/cheap "scratch run"** (smaller/faster,
+no signing, for smoke tests — preserves the experimentation freedom the brief demands) and a
+**budgeted "submit run"** (full frozen val loop, signed artifact, counts against budget).
+This keeps smoke-test freedom *and* cost control *and* reward-hacking rigor.
+
+Whatever the backend: experimentation freedom and submission rigor are *independent* of it.
+The frozen-runner + signing design works on any runtime.
 
 ---
 
@@ -276,8 +319,10 @@ it. The frozen-runner + signing design works on any runtime.
   field selects A vs B. Reads target loss, budget, sweep grid from config.
 - **`setup(task, runtime)`**: provision the frozen runner + frozen modules + baseline +
   data spec into the runtime before the agent starts.
-- **Toolset(s)** (`servers/`): the `submit` tool (sealed run + sign + record). Possibly a
-  scratch/`run_training` tool *only* if experimentation isn't via direct bash on GPU.
+- **Toolset(s)** (`servers/`): two tools over a backend-selected `Runtime` (§7 option B) —
+  a cheap unlimited **`scratch_run`** (smoke tests) and a budgeted **`submit_run`** (sealed
+  frozen val loop + sign + record). Both spin up / tear down a GPU runtime per run rather
+  than calling the bespoke `modal.Function.from_name` path.
 - **Harness:** `bash_edit` (bash + edit + MCP) — already the default; good fit. The agent
   gets a real shell. (`SUPPORTS_MCP = True`.)
 - **`finalize(task, trace, runtime)`**: scrape signed artifacts from the runtime, verify
@@ -295,9 +340,11 @@ it. The frozen-runner + signing design works on any runtime.
 
 Rough ordering; each phase should leave the env runnable.
 
-**Phase 0 — Infra decision (blocking).** Pick the experimentation backend (prime GPU
-runtime vs SLURM vs exec vs keep-Modal). Stand up a minimal "agent gets bash on a GPU"
-loop and confirm `torchrun` runs end-to-end. (§7 + open questions.)
+**Phase 0 — Route GPU through the Runtime (backend-agnostic).** Replace the bespoke
+`modal.Function.from_name` dispatch with a tool that runs `torchrun` via a config-selected
+v1 `Runtime` (§7 option B). Confirm the *same* code runs the baseline end-to-end on `modal`
+(dev) and `prime` (prod) by flipping `runtime.type`. No backend lock-in; SLURM deferred to a
+future custom `Runtime` subclass.
 
 **Phase 1 — Frozen runner + signed artifacts.** Split `baseline.py` into *agent-editable*
 (model/optim-wiring/train-step/schedule/#steps) vs *frozen* (val loop, val data, timing,
@@ -322,9 +369,14 @@ prompt + config flag. Decide cooldown-fraction exposure here.
 
 ## 10. Open questions / [DECISION]s to revisit
 
-- **Infra backend (Phase 0 blocker):** prime GPU runtime vs SLURM vs exec vs Modal. Need a
-  concrete choice. Leaning prime runtime for framework-nativeness; exec for fastest early
-  iteration.
+- **Infra backend — RESOLVED (don't lock in):** v1 runtimes are interoperable by config
+  (`modal`/`prime`/`docker`/`subprocess`, all GPU-capable) — so route GPU through the
+  `Runtime` and keep backend a config knob: modal for dev, prime for prod. SLURM is *not* a
+  backend; it's a future custom `Runtime` subclass if we ever target an owned cluster. The
+  current bespoke Modal-dispatch tool must be replaced to actually get this (Phase 0).
+- **GPU wiring (open):** confirm option B (GPU behind a per-run tool) over option A (harness
+  in a GPU runtime) once we measure provisioning latency/cost on prime — A may be acceptable
+  if per-rollout sandbox spin-up dominates anyway.
 - **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
   measure a real reference time.
 - **Track B y-axis:** committed to *final loss at fixed budget* over *time-to-target*
