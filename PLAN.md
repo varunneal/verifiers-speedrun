@@ -54,75 +54,94 @@ nuance on how to time validation without perverse incentives.)
 
 ## 2. The core anti-reward-hacking idea (most important section)
 
-The whole design hinges on a clean split between **what the agent authors** and **what the
-frozen runner owns**. Every official run goes through the runner — there is no second,
-"free" execution path (see §7: one unified `run`).
+The trust model is **"produce artifacts freely; establish correctness at `verify` time"** —
+*not* "constrain what the agent may write." The agent writes its **own full `train.py`** however
+it wants (max freedom). A run always emits an artifact as a side effect; whether that artifact
+is *verifiable* is decided later, by `verify()`, by auditing what the run actually produced.
 
-| Owned by | What | Why |
-| --- | --- | --- |
-| **Agent (contract)** | model architecture, optimizer construction, LR schedule, # steps | the research surface — the things worth studying |
-| **Frozen runner** | weight init, data pipeline, val loop, val data, timing, the outer step loop, metric emission | everything that determines the *score* — so the score can't be faked |
+| Layer | Role |
+| --- | --- |
+| **Agent's `train.py`** | full freedom — any architecture, optimizer, schedule, loop, tricks |
+| **Frozen runner** (injected into the sandbox) | orchestrates the run: brackets execution, provides the val loop + val data + `frozen_runner.checkpoint_step(step, model)`, saves checkpoints, writes an attestation log |
+| **Host tools (`run`/`verify`)** | the trust anchor *outside* the sandbox: measure wall-time, read artifacts back to the host, HMAC-sign them, and **re-validate saved checkpoints host-side** |
 
-The agent still has full freedom *around* this — bash, GPU, edit files, run as much as it
-wants — but a **run's official loss and time are produced entirely by frozen code starting
-from frozen init**. The agent fills a contract; it does not write the data loader or the
-stopwatch. (This is tighter than "agent writes the whole script"; see "How freezing actually
-works" below for why that weaker version is hackable.)
+The load-bearing idea: **the real anchor is host-side re-validation of saved weights, not
+in-sandbox control.** Because the official loss is recomputed host-side from the checkpoint's
+*weights*, anything the agent does in-process — monkeypatch the val loop, print fake numbers,
+skip `checkpoint_step` — is moot: it just yields an artifact that fails `verify`. This is what
+lets the agent keep full script freedom.
 
-### Artifacts: the unforgeable unit
+### Artifacts: produced always, verified later
 
-A successful run produces a **log file artifact the agent may not tamper with**. The
-artifact schema (the baseline script already gestures at this — `FINAL_VAL_LOSS:`,
-`WALL_TIME:`) should be a consistent, machine-parsable dump of:
+Every run produces an artifact (read back from the sandbox to host `runs/` before teardown; the
+agent can `cat` it but not forge it — host-signed). It is **not** assumed correct. The artifact
+records:
 
-1. **The exact code** used to generate it (verbatim, hashed).
-2. **The exact environment variables** used.
-3. **Val-loss metrics** in a fixed, consistently parsable format (per-validation-step
-   losses + final + timing).
+1. **The exact code** run (verbatim, hashed) + **env vars**.
+2. **Frozen-runner attestation:** per-checkpoint `(step, wall-time, val-loss)` + cadence + a
+   pointer to each saved checkpoint's weights.
+3. **Host-measured total wall-time** (added by the `run` tool, not the script).
 
-**[DECISION] Sign artifacts host-side, verify algorithmically — no LLM judge.** v1 ships an
-LLM judge (`verifiers/v1/judge.py`) but we don't need it. The signing must happen **host-side**
-(in the trusted `run` tool, outside the GPU sandbox) — *not* inside the sandbox, because the
-agent runs arbitrary code there and would read the HMAC secret and forge. The tool signs what
-**it** captured (host-measured wall-time + frozen-runner-emitted loss + code hash). The agent
-can read artifacts, never forge one. Verification = recompute signature + recompute stats.
+A **smoke test** is just a run whose script skips `checkpoint_step` or hacks the val loop —
+that's fine, its artifact simply won't pass `verify`. A **submission-quality** run calls the
+frozen hooks cleanly; `verify` confirms it.
+
+**[DECISION] Sign host-side, verify algorithmically — no LLM judge.** Signing happens in the
+trusted `run` tool *outside* the sandbox (in-sandbox signing would leak the HMAC secret to the
+agent's code). The tool signs what it captured + a hash of each checkpoint's weights.
 
 ### Why this matters concretely (current code is hackable)
 
-Today `SpeedrunToolset.run_training` trusts the agent's script stdout: it greps for
-`FINAL_VAL_LOSS:`/`WALL_TIME:` from text the **agent's own script printed**, and
-`speed_reward` rewards off that. An agent can simply `print("FINAL_VAL_LOSS:0.0")`. The
-plan replaces stdout-trust with **host-signed metrics from a frozen runner**.
+Today `SpeedrunToolset.run_training` greps `FINAL_VAL_LOSS:` / `WALL_TIME:` from text the
+**agent's own script printed**, and rewards off it — `print("FINAL_VAL_LOSS:0.0")` wins. We
+replace stdout-trust with host-signed artifacts whose loss is **re-derived host-side from saved
+weights**.
 
-### How freezing actually works (and why the obvious versions are hackable)
+### How `verify` establishes correctness
 
-Two tempting designs both fail:
+`verify(artifact_ids)`, host-side, over a bundle:
 
-- *"Agent writes the whole script; we stitch in a frozen `validate()`":* the agent's code
-  shares the process with the frozen val, so it can monkeypatch it or just print fake metrics
-  the tool picks up. And in-sandbox signing leaks the secret (above).
-- *"Record the final checkpoint; re-validate it host-side for the authoritative loss":* fixes
-  *loss* but is hackable on *time* — the agent trains a good model slowly in one run, saves it,
-  then in a "2-second run" reloads and re-emits it. Decoupling training-time from the model
-  breaks the timing metric.
+1. **HMAC** valid on each artifact (untampered since the run).
+2. **Re-validate** each saved checkpoint's weights in a clean host-side sandbox → the
+   *authoritative* loss curve. (Overrides any in-sandbox val number; in-process tampering can't
+   survive this.)
+3. **Anti-smuggle anchor:** the step-0 checkpoint must re-validate as *untrained* (≈ random-init
+   loss) and the trajectory must be a dense, plausible decreasing curve to the final model — so
+   you can't reload a pretrained model into a "2-second run." Manufacturing a consistent
+   trajectory costs ≈ real training.
+4. **Attestation consistency:** cadence complete, timestamps monotonic, claimed steps match.
+5. **Stats:** one-sided test that mean final loss < target across the N runs (§6).
 
-The defense against both is the same: **the frozen runner owns enough of the loop to guarantee
-training-from-scratch.** It controls weight init (frozen RNG), the data pipeline, the val loop,
-the timer, and the outer step loop; the agent supplies model architecture, optimizer
-construction, LR schedule, and # steps through a **contract** (e.g. a module exposing
-`build_model()` / `build_optimizers(params)` / `lr_schedule(step)` / `STEPS`). The runner
-imports those, runs *its* loop from frozen init, and the **host-side tool** times the whole
-sandbox exec and signs the result.
+**Score = (host-measured total wall-time, host-re-validated final loss).** Both are measured
+*outside* the sandbox, so neither is fakeable; the only residual attack (smuggle a good model
+into a short run) is what the step-0 anchor + dense trajectory close. Note this means Track A
+scores **total time of a run whose final model clears target** — not "time to reach target
+mid-run," which would require trusting in-sandbox per-step timing (the one thing host
+re-validation can't re-derive). See §5.
 
-This is tighter than "write the whole training script," but the freedom it removes (owning the
-data loader / stopwatch) isn't research; the freedom it keeps (architecture, optimizer,
-schedule) is exactly the interesting surface. It also makes Track B fall out naturally — that
-track is just a stricter contract (architecture only) on the same runner.
+### The wrapping mechanism — how the frozen runner gets control of a free-form script
 
-**Open sub-question (Phase 1):** exactly where to draw the contract line — how much of the
-training step the agent may author vs. the runner drives — trading freedom against
-verifiability. Leaning: runner owns init/data/val/timer/outer-loop; agent owns
-model/optimizer/schedule/steps and (optionally) the inner micro-step body.
+This is the key Phase-1 build question. The agent writes `train.py` freely; how does the frozen
+runner orchestrate it?
+
+- **Recommended (simple):** *runner-as-entrypoint + injected handle.* The `run` tool writes
+  `train.py` + the frozen `runner.py` into the sandbox and invokes **`runner.py`** (not the
+  agent's script). `runner.py` sets up frozen RNG/val-data/val-fn + the checkpoint dir +
+  attestation log, then executes the agent's `train.py` (`runpy.run_path`, or the agent does
+  `import frozen_runner`). The agent's loop calls `frozen_runner.checkpoint_step(step, model)`,
+  which runs frozen val at cadence and serializes the model's weights. On exit the tool reads
+  back `runs/<id>/`, measures total wall-time, and HMAC-signs host-side.
+  - *Honest caveat:* it's one process, so the agent **can** monkeypatch `checkpoint_step`. That
+    doesn't matter, because correctness rests on host-side re-validation of the saved *weights*
+    + the step-0/trajectory anchors — not on the in-process frozen code being un-monkeypatchable.
+- **Hardening (if we ever need trustworthy in-run attestation, e.g. for a time-to-target
+  metric):** *subprocess isolation.* The runner is the parent process and owns the val loop +
+  timer; the agent's `train.py` runs as a child and ships weights to the parent at each
+  `checkpoint_step` (pipe / watched file). The parent (unreachable from the child) does val +
+  stamps time, so the attestation itself becomes trustworthy without relying on re-validation.
+
+Start with the simple version; the anchor that makes it secure (host re-validation) is the same
+either way.
 
 ---
 
@@ -183,20 +202,26 @@ LR (see §4).
 
 ## 4. Enforcing the Track B constraints (tamper detection)
 
-Two complementary mechanisms; use both:
+Track B keeps the same "agent writes its own `train.py`" freedom as Track A, but adds the
+constraint that the agent **must not touch the optimizer, weight init, or base LR** — only
+architecture. Since there's no constrained contract to enforce this by construction, Track B
+enforcement is `verify`-time auditing, layered:
 
-1. **Frozen modules, not editable sections.** In Track B the optimizer defs, init scheme, and
-   base per-param LRs move from the agent's contract into the **frozen runner** (in Track A the
-   agent owns them). So the agent's contract only fills `build_model()`; init/optimizer/LR come
-   from frozen code. "Did the agent touch the optimizer" is enforced by construction — there's
-   nothing to diff.
-2. **Diff / AST check as backstop.** If any optimizer wiring must live in the agent's
-   contract, `verify` does an AST-level comparison of the relevant nodes against the frozen
-   reference and rejects the bundle on mismatch. Cheaper to reason about if mechanism (1)
-   covers most of it.
+1. **Frozen imports + static (AST) check.** The agent must build its optimizer/init/base-LR by
+   importing the frozen `Muon` / `Adam` / `init_weights` / `BASE_LRS` (not redefining them).
+   `verify` statically analyzes the submitted `train.py`: the frozen symbols are imported, not
+   shadowed/redefined, and called with the frozen arguments (no overridden LR/betas/init scale).
+   Reject the bundle on mismatch.
+2. **Init anchor (re-validation).** The step-0 checkpoint must match the frozen init scheme
+   (e.g. re-validates to the expected untrained loss band; optionally seed init via a frozen
+   helper so the step-0 weights are reproducible). Catches an agent that imports the frozen init
+   but bypasses it at runtime.
+3. **LR multiplier is runner-injected.** During a sweep the multiplier is applied by the
+   **frozen runner**, never set by the agent — the agent's script reads the base LR from the
+   frozen module and the runner scales it per-run.
 
-The LR multiplier is applied by the **frozen runner**, not the agent — the agent never
-sees or sets it during a sweep; it's injected per-run.
+(Track B is the place this auditing must be tightened; Track A doesn't restrict optimizer/init,
+so it skips 1–3 and relies only on the §2 anchors.)
 
 ---
 
@@ -205,22 +230,24 @@ sees or sets it during a sweep; it's injected per-run.
 The brief flagged a real tension: timing validation end-to-end could perversely penalize
 validating between steps. Resolution:
 
-**[DECISION] Time everything end-to-end (compile + train + val), but enforce a fixed,
-frozen validation cadence** — e.g. validate **every X = 250 steps and always at the end**.
-Because cadence is fixed and frozen, val time becomes a uniform overhead nobody can game
-(can't skip val to look faster; can't validate constantly to cherry-pick). The
-current baseline validates on a variable schedule (`125`, then `25` near the end) and
-prints its own metrics — that schedule + the metric printing **move into the frozen
-runner**.
+**[DECISION] Time everything end-to-end (compile + train + val), measured host-side.** The
+official wall-time is the `run` tool's measurement of the whole sandbox exec — not the agent's
+`time.perf_counter`. Compile time counts (it's real wall-clock the researcher pays).
 
-- Compile time counts (it's real wall-clock the researcher pays).
-- The official wall-time is measured **host-side** (the `run` tool times the whole sandbox
-  exec), not the agent's `time.perf_counter`.
+**[DECISION] Score total time of a run whose final model clears target — not time-to-target.**
+"Time to reach target mid-run" would require trusting in-sandbox per-step timestamps, the one
+thing host re-validation can't re-derive. "Total time, final model re-validates below target"
+needs only the host-measured total + the host re-validation (§2), so it's fully un-fakeable.
+This matches §6 (score = mean total wall-time, conditional on final loss < target) and is
+exactly modded-nanoGPT's structure.
 
-Note: now that the frozen runner owns init/data/loop/timer (§2), forced cadence is **no longer
-a security requirement** — the agent can't skip frozen val to fake a faster time, because it
-doesn't own the loop. Keep the fixed cadence anyway for *comparability* (uniform val overhead
-across submissions), not anti-hacking.
+**Validation cadence:** the agent calls `frozen_runner.checkpoint_step` at a fixed cadence
+(e.g. every X = 250 steps + at the end), which runs frozen val and saves a checkpoint. This is
+required for the **anti-smuggle trajectory** (§2: dense, re-validatable checkpoints), and it
+makes val overhead uniform across submissions (comparability). It is *not* a timing-security
+mechanism — the agent could skip it, but then the artifact has no trajectory and fails
+`verify`. The current baseline's variable schedule (`125`, then `25`) is replaced by this
+frozen cadence.
 
 ---
 
@@ -230,9 +257,9 @@ A submission is **N run artifacts**, not one. Training is noisy; one lucky run b
 target is not a real result.
 
 - **Loss test:** verify with statistical confidence that the *true mean* final val loss
-  is below the target. Use a **one-sided test** on the N per-run final losses (sample mean
-  + std → one-sided t-test, reject if `p < 0.05` that mean ≥ target). modded-nanoGPT has
-  the standard formula/snippets for exactly this — reuse that approach.
+  is below the target. Use a **one-sided test** on the N per-run **host-re-validated** final
+  losses (§2) (sample mean + std → one-sided t-test, reject if `p < 0.05` that mean ≥ target).
+  modded-nanoGPT has the standard formula/snippets for exactly this — reuse that approach.
 - **Reported value (the score):** the **mean wall-time across the N runs** — *only valid
   if the loss test passes*. If it fails, the submission is rejected (no time credit).
 - **Min N:** enforce a floor (TBD, e.g. ≥ 3–5) so the test has power.
@@ -269,25 +296,22 @@ provisioning time, but a clean room per run is a *feature* for tamper-proof subm
 
 Don't run the harness *inside* a GPU runtime (it would hold an H100 idle while the agent
 reads logs / thinks / edits). Instead the harness runs cheap, and a **tool spins up a
-GPU `Runtime` per run**, executes the agent's contract under the frozen runner, collects a
-host-signed artifact, and tears down. The backend (modal/prime) is one config knob.
+GPU `Runtime` per run**, runs the agent's `train.py` under the frozen runner (§2), reads the
+artifact back to the host, signs it, and tears down. The backend (modal/prime) is one config knob.
 
-**Unify on a single run path — every run always produces a signed artifact.** There is no
-"scratch vs submit" duality: the agent always calls the same `run`, which always goes through
-the frozen runner and always emits a signed artifact. A "smoke test" is just a `run` with few
-steps — it produces a legit (but unimpressive) artifact, same as any other. This removes a
-whole class of "did the scratch path cheat and get passed off as a submission" ambiguity:
-every artifact is trustworthy by construction.
+**Unify on a single run path — every run always produces an artifact.** There is no "scratch
+vs submit" duality: the agent always calls the same `run`. A "smoke test" is just a `run` whose
+script skips the frozen hooks — its artifact simply won't pass `verify` (§2). Correctness is a
+`verify`-time property, not a property of which tool you called.
 
-- **`run(contract, run_id)`** — the only execution tool. Runs the agent's contract in a fresh
-  GPU sandbox under the frozen runner (init/data/val/timer/loop), and writes a **host-signed**
-  artifact (code hash + env + per-val losses + timestamps + wall-time) to an agent-readable,
-  agent-unforgeable location.
-- **`verify(artifact_ids)`** — takes a set of artifacts and checks they're legitimate (valid
-  host signatures, untampered, matching code hash across the set) and that they clear the bar
-  (the one-sided statistical test that mean final loss < target); returns pass/fail + the
-  score (mean wall-time). The agent calls it to confirm its bundle qualifies; scoring re-runs
-  it authoritatively at finalize.
+- **`run(script, run_id)`** — the only execution tool. Runs the agent's `train.py` in a fresh
+  GPU sandbox under the frozen runner, reads `runs/<run_id>/` (attestation + saved checkpoints)
+  back to the host, and writes a **host-signed** artifact (code hash + env + attestation +
+  host-measured wall-time) to an agent-readable, agent-unforgeable location.
+- **`verify(artifact_ids)`** — host-side audit of a bundle (§2): HMAC, re-validate saved
+  checkpoints, step-0/trajectory anchor, attestation consistency, one-sided loss test; returns
+  pass/fail + the score (mean total wall-time). The agent calls it to confirm its bundle
+  qualifies; scoring re-runs it authoritatively at finalize.
 
 So "submission" is just *selecting a bundle of already-produced artifacts and verifying them* —
 not a separate kind of run. Experimentation freedom and submission rigor are independent of the
@@ -302,10 +326,11 @@ backend, and (for now) of any budget (§11).
 - **`setup(task, runtime)`**: provision the frozen runner + frozen modules + baseline +
   data spec into the runtime before the agent starts.
 - **Toolset(s)** (`servers/`): two tools over a backend-selected `Runtime` (§7) — **`run`**
-  (spins up a GPU runtime, executes the agent's contract under the frozen runner, host-signs
-  the artifact, tears down) and **`verify`** (checks an artifact bundle's signatures + runs the
-  stats). Replaces the bespoke `modal.Function.from_name` path. These are `@vf.tool` methods on
-  a `Toolset` → served as an MCP server; the model calls them as `<prefix>_run` / `<prefix>_verify`.
+  (spins up a GPU runtime, runs the agent's `train.py` under the frozen runner, reads the
+  artifact back + host-signs it, tears down) and **`verify`** (host-side audit of a bundle:
+  re-validate checkpoints + signatures + stats). Replaces the bespoke `modal.Function.from_name`
+  path. These are `@vf.tool` methods on a `Toolset` → served as an MCP server; the model calls
+  them as `<prefix>_run` / `<prefix>_verify`.
 - **Harness:** `bash_edit` (bash + edit + MCP) — already the default; good fit. The agent
   gets a real shell. (`SUPPORTS_MCP = True`.)
 - **`finalize(task, trace, runtime)`**: scrape signed artifacts from the runtime, re-run
@@ -332,9 +357,9 @@ need different combinations, and we want to A/B individual pieces cleanly.
 **Fragments (each an independent, named block):**
 - **Role / framing** — "you are an autonomous ML-training researcher…"
 - **Environment facts** — hardware, data, tokenizer, val target, time limit.
-- **Rules / contract** — the run contract (what the agent authors vs what the frozen runner
-  owns, §2). **Track-dependent**: Track A = model/optimizer/schedule/steps; Track B tightens
-  to architecture-only and swaps in the LR-sweep/AUC objective.
+- **Rules / protocol** — the agent writes its own `train.py` but must call the frozen
+  `checkpoint_step` hooks for the artifact to verify (§2). **Track-dependent**: Track A is open;
+  Track B adds "don't touch optimizer/init/base LR — architecture only" + the LR-sweep/AUC objective.
 - **Tools** — `bash`, `edit`, `run`, `verify` and what each does.
 - **Submission protocol** — `run` produces signed artifacts; `verify` a bundle; N-run
   requirement; statistical loss test.
@@ -354,21 +379,25 @@ the prompt from `(track, config, flags)`. Today `prompts.py` is a monolithic `SY
 
 Rough ordering; each phase should leave the env runnable.
 
-**Phase 0 — Route GPU through the Runtime (modal + prime).** Replace the bespoke
-`modal.Function.from_name` dispatch with a per-run tool that runs `torchrun` via a
-config-selected v1 `Runtime` (§7). Confirm the *same* code runs the baseline end-to-end on
-both `modal` and `prime` by flipping `runtime.type`.
+**Phase 0 — Route GPU through the Runtime (modal + prime) + baseline e2e.** Replace the
+bespoke `modal.Function.from_name` dispatch with a per-run tool that runs `torchrun` via a
+config-selected v1 `Runtime` (§7). **Gate: `baseline.py` runs end-to-end and reaches the
+target on both `modal` and `prime` by flipping `runtime.type`** — data is present, torchrun
+launches, val prints, wall-time is sane. This is the foundational smoke test; nothing else is
+trustworthy until it passes. Capture the baseline's reference time/loss here.
 
-**Phase 1 — Frozen runner + contract + host-signed `run`.** Split `baseline.py` into the
-*frozen runner* (init/data/val/timer/outer-loop, metric emission) and the *agent contract*
-(model/optimizer/schedule/steps — see §2). Decide where the contract line sits. Build the
-unified `run` tool (executes the contract under the runner, host-signs the artifact), the
-artifact schema + signer + a deterministic verifier. Replace the stdout-trust path. This kills
-the current reward hack.
+**Phase 1 — Frozen runner + the wrapping mechanism + host-signed `run`.** Build the frozen
+runner (val loop/data, `checkpoint_step`, attestation log, checkpoint saving) and the wrapping
+mechanism (runner-as-entrypoint + injected handle, §2). Build the unified `run` tool (runs the
+agent's `train.py` under the runner, reads artifacts back, host-signs), the artifact schema +
+signer. **Gate: the baseline, run through the frozen runner on modal/prime, produces a valid
+signed artifact end-to-end** (checkpoints saved, attestation consistent). Replace the
+stdout-trust path — this kills the current reward hack.
 
-**Phase 2 — `verify` + stats.** The `verify` tool: take a bundle of signed artifacts → check
-signatures + matching code hash → one-sided t-test vs target → mean wall-time. Reward =
-verified speedup. (Budget is *not* wired here — see Phase 5.)
+**Phase 2 — `verify` + stats.** The `verify` tool: host-side re-validation of saved checkpoints
++ HMAC + step-0/trajectory anchor + attestation consistency + one-sided t-test vs target →
+mean total wall-time (§2, §6). Reward = verified speedup. (Budget is *not* wired here — see
+Phase 5.)
 
 **Phase 3 — Track A polish + modular system prompt.** Refactor `prompts.py` into swappable
 fragments + a composer (§9). Rewards, group rewards, metrics, stop conditions; make `vf-eval`
@@ -398,9 +427,15 @@ Not needed for the env to function; add once the metric is decided.
   Whatever we pick, it meters *all* `run` calls, not just verified submissions — so it's
   decoupled from the run/verify split (§7). Today's `max_submissions` count is a placeholder,
   not the design.
-- **Contract line (Phase 1):** exactly how much of the training step the agent authors vs the
-  frozen runner drives — the freedom/verifiability trade in §2. Leaning: runner owns
-  init/data/val/timer/outer-loop; agent owns model/optimizer/schedule/steps.
+- **Wrapping mechanism — DECIDED, build in Phase 1:** agent writes its own `train.py`; the
+  frozen runner wraps it (runner-as-entrypoint + injected handle), and correctness is a
+  `verify`-time property anchored on host-side re-validation of saved checkpoints (§2). Open
+  detail: whether the simple single-process version suffices or we need subprocess isolation
+  (only if a future metric needs trustworthy in-run attestation).
+- **Anti-smuggle robustness:** the step-0-untrained + dense-trajectory check makes faking cost
+  ≈ real training, but isn't a hard proof. Revisit if it proves gameable (option: spot
+  re-training audits). Choosing total-time-final-below-target (not time-to-target) keeps this
+  the *only* residual attack.
 - **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
@@ -421,7 +456,7 @@ Not needed for the env to function; add once the metric is decided.
 
 ```
 nanogpt_speedrun/
-├── baseline.py          # standalone training script — to be split into frozen runner + agent contract (Phase 1)
+├── baseline.py          # standalone training script — becomes reference train.py + frozen runner (Phase 1); e2e gate in Phase 0
 ├── prompts.py           # SYSTEM_PROMPT, TASK_PROMPT — to refactor into fragments + composer (Phase 3)
 ├── state.py             # SpeedrunState
 ├── servers/speedrun.py  # SpeedrunToolset.modal_run_training — TRUSTS AGENT STDOUT (hackable; Phase 1/2 replaces with run/verify)
