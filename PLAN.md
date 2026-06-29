@@ -226,11 +226,13 @@ corresponds to a reference artifact bundle.
 
 ## 7. Infrastructure: Modal + Prime
 
-**[DECISION] Two supported backends: `modal` for dev, `prime` for prod.** Both are v1
-`Runtime`s and GPU-capable, and the backend is a single config field (`--harness.runtime.type`
-/ toml `runtime = { type = ... }`) — harness and taskset code are identical across the two.
-Modal stays because it's the easy path for "just run the baseline" (invoke a function);
-Prime is the production target. (Other v1 backends exist but we're not designing for them.)
+**[DECISION] Two supported backends: `modal` and `prime`, interchangeable by config.** Both
+are v1 `Runtime`s and GPU-capable, and the backend is a single config field
+(`--harness.runtime.type` / toml `runtime = { type = ... }`) — harness and taskset code are
+identical across the two. They run the same code; the only difference is operational: **Modal
+is lower-friction for one-off manual runs** (invoke a function — easy to "just run the
+baseline"), **Prime is the backend wired into the training stack** (prime-rl). Pick whichever
+fits the moment. (Other v1 backends exist but we're not designing for them.)
 
 ### The one design change required: route GPU through the `Runtime`
 
@@ -289,7 +291,7 @@ Rough ordering; each phase should leave the env runnable.
 **Phase 0 — Route GPU through the Runtime (modal + prime).** Replace the bespoke
 `modal.Function.from_name` dispatch with a per-run tool that runs `torchrun` via a
 config-selected v1 `Runtime` (§7). Confirm the *same* code runs the baseline end-to-end on
-`modal` (dev) and `prime` (prod) by flipping `runtime.type`.
+both `modal` and `prime` by flipping `runtime.type`.
 
 **Phase 1 — Frozen runner + signed artifacts.** Split `baseline.py` into *agent-editable*
 (model/optim-wiring/train-step/schedule/#steps) vs *frozen* (val loop, val data, timing,
@@ -314,8 +316,8 @@ prompt + config flag. Decide cooldown-fraction exposure here.
 
 ## 10. Open questions / [DECISION]s to revisit
 
-- **Infra backend — RESOLVED:** modal (dev) + prime (prod), both via the v1 `Runtime`,
-  backend as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
+- **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
+  as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
   measure a real reference time.
 - **Track B y-axis:** committed to *final loss at fixed budget* over *time-to-target*
