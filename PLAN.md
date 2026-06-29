@@ -251,26 +251,30 @@ reads logs / thinks / edits). Instead the harness runs cheap, and a **tool spins
 GPU `Runtime` per run**, writes the script + frozen runner into it, runs `torchrun`,
 collects the (signed) artifact, and tears down. The backend (modal/prime) is one config knob.
 
-Give the agent **two paths** over this:
-- **`scratch_run`** — cheap/unlimited, no signing; for smoke tests. Preserves the
-  experimentation freedom the brief demands.
-- **`submit_run`** — budgeted; full frozen val loop, signed artifact, counts against budget.
+Give the agent **two paths** over this. The distinction is **rigor, not budget** (budget is a
+separate, undecided axis — see §11):
+- **`scratch_run`** — fast iteration; runs the agent's script as-is, no frozen val loop, no
+  signed artifact. For smoke tests and experimentation. Preserves the freedom the brief demands.
+- **`submit_run`** — the official path: full frozen val loop, signed artifact, recorded for
+  scoring.
 
-This keeps smoke-test freedom, cost control, and reward-hacking rigor at once. Experimentation
-freedom and submission rigor are independent of which backend is configured.
+So the two paths differ only in whether the result is a *trusted, signed* artifact.
+Experimentation freedom and submission rigor are independent of which backend is configured,
+and (for now) independent of any budget.
 
 ---
 
 ## 8. Mapping to verifiers v1 (how the pieces land)
 
 - **Taskset** (`taskset.py`): owns tasks, tools, rewards, metrics, stops; a `track` config
-  field selects A vs B. Reads target loss, budget, sweep grid from config.
+  field selects A vs B. Reads target loss, sweep grid (and later, budget) from config.
 - **`setup(task, runtime)`**: provision the frozen runner + frozen modules + baseline +
   data spec into the runtime before the agent starts.
-- **Toolset(s)** (`servers/`): two tools over a backend-selected `Runtime` (§7 option B) —
-  a cheap unlimited **`scratch_run`** (smoke tests) and a budgeted **`submit_run`** (sealed
-  frozen val loop + sign + record). Both spin up / tear down a GPU runtime per run rather
-  than calling the bespoke `modal.Function.from_name` path.
+- **Toolset(s)** (`servers/`): two tools over a backend-selected `Runtime` (§7) —
+  **`scratch_run`** (fast iteration, unsigned) and **`submit_run`** (sealed frozen val loop +
+  sign + record). Both spin up / tear down a GPU runtime per run rather than calling the
+  bespoke `modal.Function.from_name` path. These are `@vf.tool` methods on a `Toolset` →
+  served as an MCP server; the model calls them as `<prefix>_scratch_run` / `_submit_run`.
 - **Harness:** `bash_edit` (bash + edit + MCP) — already the default; good fit. The agent
   gets a real shell. (`SUPPORTS_MCP = True`.)
 - **`finalize(task, trace, runtime)`**: scrape signed artifacts from the runtime, verify
@@ -279,12 +283,41 @@ freedom and submission rigor are independent of which backend is configured.
   the loss test passes; Track B: −AUC or a normalized transform).
 - **`@group_reward`**: relative "fastest/best in group" across a task's rollouts — useful
   RL signal (already prototyped as `fastest_in_group`).
-- **`@stop`**: submission-budget exhaustion (already prototyped as `budget_exhausted`).
-- **State** (`SpeedrunState`): per-rollout run records, best result, counts.
+- **`@stop`**: ends the rollout. Today a submission-count cap (`budget_exhausted`); the real
+  stop condition depends on the budget decision (§11) — e.g. GPU-hours exhausted → instant
+  session termination. Deferred.
+- **State** (`SpeedrunState`): per-rollout run records, best result, counts (and later,
+  accumulated GPU-hours).
 
 ---
 
-## 9. Phased implementation plan
+## 9. System prompt — modular composition
+
+The agent's system prompt is large and load-bearing, and it **must be built from swappable
+modular fragments**, not a single monolithic string. Different tracks/configs/experiments
+need different combinations, and we want to A/B individual pieces cleanly.
+
+**Fragments (each an independent, named block):**
+- **Role / framing** — "you are an autonomous ML-training researcher…"
+- **Environment facts** — hardware, data, tokenizer, val target, time limit.
+- **Rules / contract** — what's frozen vs editable. **Track-dependent**: Track A = open;
+  Track B swaps in the "you may not touch optimizers / init / base LR; architecture only"
+  block + the LR-sweep/AUC objective.
+- **Tools** — `bash`, `edit`, `scratch_run`, `submit_run` and how they differ.
+- **Submission protocol** — signed artifacts, N-run requirement, statistical loss test.
+- **Budget** — only once budget exists (§11): metric, how to check remaining, that running
+  out **instantly terminates the session**.
+- **Strategy hints** — optional, swappable, *toggleable*. Whether to include hand-holding
+  hints is itself an experimental knob (measures unaided research ability vs guided).
+- **Working style** — autonomy, scratchpad/notes discipline, hypothesis tracking.
+
+**Design:** keep these as named pieces in `prompts.py` with a small composer that assembles
+the prompt from `(track, config, flags)`. Today `prompts.py` is a monolithic `SYSTEM_PROMPT`
++ `TASK_PROMPT` with `.format()` — refactor into fragments + a builder (Phase 3).
+
+---
+
+## 10. Phased implementation plan
 
 Rough ordering; each phase should leave the env runnable.
 
@@ -298,24 +331,38 @@ both `modal` and `prime` by flipping `runtime.type`.
 cadence, metric emission, HMAC signing). Build the artifact schema + signer + a
 deterministic verifier. Replace the stdout-trust path. This kills the current reward hack.
 
-**Phase 2 — Submission flow + stats.** The `submit` channel: N runs of one script in the
-sealed scaffold → signed bundle → one-sided t-test vs target → mean wall-time. Wire the
-submission budget here. Reward = verified speedup.
+**Phase 2 — Submission flow + stats.** The `submit_run` channel: N runs of one script in the
+sealed scaffold → signed bundle → one-sided t-test vs target → mean wall-time. Reward =
+verified speedup. (Budget is *not* wired here — see Phase 5.)
 
-**Phase 3 — Track A polish.** Prompts, rewards, group rewards, metrics, stop conditions;
-make `vf-eval` produce sensible traces. This is a complete, un-hackable open-speedrun env.
+**Phase 3 — Track A polish + modular system prompt.** Refactor `prompts.py` into swappable
+fragments + a composer (§9). Rewards, group rewards, metrics, stop conditions; make `vf-eval`
+produce sensible traces. This is a complete, un-hackable open-speedrun env.
 
 **Phase 4 — Track B (constrained / LR-sweep).** Frozen optimizer/init/base-LR modules +
 tamper backstop; LR-multiplier sweep driver in the frozen runner; AUC scoring; per-track
-prompt + config flag. Decide cooldown-fraction exposure here.
+prompt fragments + config flag. Decide cooldown-fraction exposure here.
 
-**Phase 5 — later / nice-to-have.** Internet access for the agent (paper reading); the
+**Phase 5 — Budget / metering (deferred; design undecided).** Pick the budget metric
+(GPU-hours leading candidate — see §11), meter usage across *all* GPU runs (scratch + submit,
+across concurrent sandboxes), expose remaining budget to the agent, and make exhaustion the
+terminal `@stop`. Not needed for the env to function; add once the metric is decided.
+
+**Phase 6 — later / nice-to-have.** Internet access for the agent (paper reading); the
 `sp8192` tokenizer variant as an alternate task; larger sweeps; difficulty ladder.
 
 ---
 
-## 10. Open questions / [DECISION]s to revisit
+## 11. Open questions / [DECISION]s to revisit
 
+- **Budget — UNDECIDED, deferred (Phase 5):** *not* settled, and not needed yet. Candidate
+  metrics: GPU-hours (leading — most principled), $ cost, or unbudgeted/"free". **GPU-hours**
+  is appealing because it meters real compute regardless of how the agent parallelizes — the
+  agent could run **multiple modal/prime sandboxes simultaneously** and all of it counts
+  against one pool; **exhaustion instantly terminates the session** (the agent is told this).
+  Whatever we pick, it meters *all* GPU use (scratch + submit), not just submissions — so it's
+  decoupled from the scratch/submit distinction (§7). Today's `max_submissions` count is a
+  placeholder, not the design.
 - **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
