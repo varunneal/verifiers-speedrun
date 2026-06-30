@@ -429,24 +429,26 @@ The `run` tool (iteration) is the only part whose placement differs by deploymen
   there means **nested provisioning** — creds + SDK + network *inside* the agent's sandbox, where
   the agent could read/abuse the creds (cost attack, exfiltration). This is the real wrinkle.
 
-**[DECISION — lean] For training, give the rollout one warm GPU box, don't nest.** Provision a
-single GPU box for the rollout (the framework provisions it from the host; the harness runs in it
-or attaches to it) and **reuse it across the agent's iteration runs**. Trade-offs, and why they're
-acceptable here:
+**[DECISION] For training, the rollout IS one warm GPU box — don't nest.** Run the **harness in
+a GPU runtime** (`harness.runtime` = modal/prime with `gpu="H100"`) — a **supported v1 path** (the
+framework provisions it from the host; harness + colocated tools live on it; no nesting, no creds
+in a sandbox the agent shells). The agent's iteration runs *locally* on this box; `verify` still
+spawns its own fresh box host-side. Trade-offs, and why they're acceptable:
 
-- *Pro:* no creds in the agent's sandbox, no nested SDK, operationally simple; the agent can even
-  shell the box directly ("researcher with a workstation").
-- *Con — holds the H100 during thinking:* tolerable, especially at 1×H100, and the agent iterates
-  sequentially anyway. (If idle cost ever dominates, the alternative is nested on-demand spawn
-  with creds injected into the sandbox — noted, not preferred.)
+- *Pro:* no creds in the agent's sandbox, no nested SDK, operationally simple; the agent gets a
+  real shell on the H100 ("researcher with a workstation").
+- *Con — holds the H100 the whole rollout:* this is the point, not a bug → **GPU-time literally
+  equals rollout wall-clock equals research time** (§11). At sequential 1×H100 the box is busy
+  most of the rollout anyway. (If idle cost ever dominates at 8×H100, the fallback is nested
+  on-demand spawn — noted, not preferred.)
 - *Con — state leaks between iteration runs* (same filesystem): **harmless**, because iteration
   is untrusted and the **headline score is the agent's artifact re-checked by the host-side fresh
-  box** (§6). In fact the clean-box spot-check is exactly what catches an agent that exploited
-  warm-box leakage (e.g. cached a model) — its reported numbers won't reproduce on the fresh box.
+  box** (§6). The clean-box spot-check is exactly what catches an agent that exploited warm-box
+  leakage (e.g. cached a model) — its reported numbers won't reproduce on the fresh box.
 
 Net: **`verify` is always a fresh host-spawned box (clean, no nesting); the agent's iteration in
-training rides a warm rollout box.** Dev collapses both onto the host. The SSOT `run_training_job`
-is identical underneath.
+training rides the warm rollout box (= the GPU harness runtime).** Dev collapses both onto the
+host. The SSOT `run_training_job` is identical underneath.
 
 ---
 
@@ -662,8 +664,10 @@ produce real research wins in testing; we only confirm every piece works in isol
 ## 11. Open questions / [DECISION]s to revisit
 
 - **Budget — UNDECIDED, deferred (Phase 5); but the metric clarified.** Because runs are
-  **sequential** (§7), **GPU-hours = rollout wall-clock = total research time** — the three
-  collapse into one quantity. So budget is cleanest framed as a single **research-time clock**
+  **sequential** *and* the warm GPU box is held for the whole rollout (§7), **GPU-hours = rollout
+  wall-clock = total research time** — the three are *literally* the same quantity (the H100 meter
+  ticks for exactly the rollout's duration). So budget is cleanest framed as a single
+  **research-time clock**
   ("you have ~T left"): intuitive to the agent, and the literal truth. It meters *all* `run`/
   `verify` calls (not just submissions); **exhaustion instantly ends the session**. ($-cost is a
   linear rescale of the same thing; "unbudgeted" stays an option.) Earlier drafts wrongly
@@ -703,9 +707,11 @@ produce real research wins in testing; we only confirm every piece works in isol
 - **Execution placement & SSOT — DECIDED (§7):** one `run_training_job` (fresh box) is the SSOT
   used by `verify`, dev-`run`, and baseline; the inner `frozen_runner` contract is invariant.
   **Authoritative `verify` runs host-side in `finalize`/scoring → no nesting.** Dev iteration =
-  subprocess host spawns boxes; **training iteration = one warm rollout GPU box (no nesting, no
-  creds-in-sandbox)** — accepts idle-GPU + harmless state-leak (the host-side fresh-box gate
-  catches any leak exploit). Nested on-demand spawn is the noted alternative if idle cost bites.
+  subprocess host spawns boxes; **training iteration = the harness runs IN a GPU runtime
+  (`harness.runtime` gpu spec — a supported v1 path), one warm rollout box**, no nesting / no
+  creds in the agent's sandbox. Accepts idle-GPU (= the budget clock, §11) + harmless state-leak
+  (the host-side fresh-box gate catches any leak exploit). Nested spawn is the noted 8×H100
+  fallback.
 - **Hardware — DECIDED:** start **1×H100** (baseline ≈1 hr); 8×H100 is a later phase (≈10 min).
   `target_loss`/`baseline_time` are placeholders set from the Phase-0 e2e run; the baseline's
   8-GPU assumptions must be made to work at `world_size=1`. `n_steps` is a config hyperparam.
