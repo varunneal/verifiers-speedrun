@@ -509,8 +509,15 @@ Rough ordering; each phase should leave the env runnable.
   - **Where to host it — a collaborative, step-by-step task with the user** (needs their registry
     account/auth, so do it together when we reach it). The runtime pulls an **OCI/container image
     by name**, which is a *different* thing from where the raw data lives:
-    - **Registry for the image:** **GHCR** (`ghcr.io`, free public, tied to the repo —
-      recommended) or **Docker Hub**. This is what the runtime references.
+    - **Registry for the image:** **GHCR** (`ghcr.io`) recommended — **public images are free**
+      (unlimited storage/bandwidth) and have **no pull rate limits** (Docker Hub's free tier
+      *does* rate-limit anonymous pulls, which bites when sandboxes pull repeatedly). Keep it
+      **public** so runtimes pull anonymously (no registry creds in Modal/Prime). Push flow:
+      `gh auth refresh -s write:packages` → `gh auth token | docker login ghcr.io …` →
+      `docker build -t ghcr.io/<owner>/<name>:<tag> .` → `docker push …` (no `gh` image-push
+      command — `gh` does auth, `docker` does the push). Alternative: a GitHub Actions
+      `docker/build-push-action` job builds+pushes via the built-in `GITHUB_TOKEN`, so the 10GB
+      never touches a laptop.
     - **HuggingFace is the data *source*, not an image registry.** The shards already live at
       `varunneal/fineweb-tokenized`; HF hosts datasets/models, not runtime container images — so
       we still bake into an image and push to GHCR/Docker Hub. (The Dockerfile can `snapshot_
