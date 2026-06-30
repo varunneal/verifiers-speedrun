@@ -504,9 +504,18 @@ Rough ordering; each phase should leave the env runnable.
 - **Bake the data into a registry image.** The v1 `ModalRuntime`/`PrimeRuntime` take only a
   registry **image name** (no Modal Volume, no programmatic `.run_commands()` build like today's
   `modal_app.py`). So build an image with the tokenized FineWeb shards baked in and **publish it**
-  (GHCR or Docker Hub — easy, we own it; no fork of verifiers needed). Bonus: data-in-image is
-  what lets a future `verify` run **network-blocked** (the clean-room, §11) — you can't block
-  network while downloading data at runtime.
+  (no fork of verifiers needed). Bonus: data-in-image is what lets a future `verify` run
+  **network-blocked** (the clean-room, §11) — you can't block network while downloading at runtime.
+  - **Where to host it — a collaborative, step-by-step task with the user** (needs their registry
+    account/auth, so do it together when we reach it). The runtime pulls an **OCI/container image
+    by name**, which is a *different* thing from where the raw data lives:
+    - **Registry for the image:** **GHCR** (`ghcr.io`, free public, tied to the repo —
+      recommended) or **Docker Hub**. This is what the runtime references.
+    - **HuggingFace is the data *source*, not an image registry.** The shards already live at
+      `varunneal/fineweb-tokenized`; HF hosts datasets/models, not runtime container images — so
+      we still bake into an image and push to GHCR/Docker Hub. (The Dockerfile can `snapshot_
+      download` from HF at build time, or just `COPY` the **already-local** shards in — the data
+      is downloaded locally, so the build is straightforward either way.)
 - **Route GPU through the Runtime.** Replace the bespoke `modal.Function.from_name` dispatch with
   a per-job tool that runs `torchrun` via a config-selected v1 `Runtime` (§7).
 - **Baseline e2e gate.** **`baseline.py` runs end-to-end and reaches target on `modal` (and
@@ -606,10 +615,18 @@ produce real research wins in testing; we only confirm every piece works in isol
   `network_access=False` *possible* (you can't block network while downloading data at runtime) —
   so the clean room becomes a one-line flag flip later, not a project. `verify` should also be
   isolated from prior runs and on pinned hardware.
-- **Data delivery — DECIDED (Phase 0):** bake tokenized FineWeb shards into a **published
-  registry image** (GHCR/Docker Hub). The v1 `ModalRuntime`/`PrimeRuntime` take only an image
-  *name* — no Modal Volume, no programmatic `.run_commands()` build — so this (not a verifiers
-  fork) is the path, and it doubles as the network-isolation enabler above.
+- **Data delivery — DECIDED (Phase 0), with eyes open on friction:** bake tokenized FineWeb
+  shards into a **published registry image** (GHCR/Docker Hub). The v1 `ModalRuntime`/
+  `PrimeRuntime` take only an image *name* — no Modal Volume, no programmatic `.run_commands()`
+  build — so this (not a verifiers fork) is the path, and it doubles as the network-isolation
+  enabler above. *Friction is bounded:* it's **one-and-done per dataset version** (rebuild only
+  when the *data* changes — sp4096↔sp8192, shard count, val set; never for code/env/prompt
+  changes), and image *pull* happens **before** the timer starts (doesn't affect score) and is
+  worker-cached. Reducers: (a) bake only as many train shards as the longest run consumes (~a few
+  B tokens) + the val shard — image size is a knob; (b) build from HF *inside* `docker build` so
+  the 10GB never touches your laptop. **Escape hatch:** if we end up iterating on the dataset
+  *often*, that's the trigger to do the small `ModalRuntime` Volume fork. Rejected alternative:
+  runtime HF download — ~10GB per run + forces network on (kills clean-room).
 - **Invocation & model contract (§2; finalize in Phase 1):** **DECIDED** — `train.py` is the
   torchrun entrypoint and `import frozen_runner` (`get_train_loader`/`timer`/`validate`/`finish`),
   not a runner that `runpy`s the script. **LEANING** — model forward = baseline's
