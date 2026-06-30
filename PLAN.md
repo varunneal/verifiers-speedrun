@@ -126,6 +126,40 @@ anything in its *own* session runs and it changes nothing, since the official me
 clean re-run. (Requirement: the re-run sandbox is clean + network-controlled + on pinned
 hardware, so the code can't pull external weights and timing is comparable.)
 
+### Code honesty — what re-run can't catch
+
+Re-run proves the *numbers* are real, but a cheat that **reproduces deterministically** sails
+through it. Three classes, in increasing difficulty:
+
+1. **Monkeypatching the timer / `validate()` / torch internals.** On the official re-run the
+   wrapper owns the timer + `validate()` (and the subprocess-isolation hardening above runs them
+   out of the agent's reach), so patching them in-process doesn't move the official numbers.
+   Patching *torch* to leak (e.g. non-causal attention) is model-level cheating → (3).
+2. **Reading the val targets / labels.** The wrapper owns the val set; `train.py` is handed only
+   the train stream, so legitimately it has no val labels. Reaching the val shard on disk is a
+   red flag — statically detectable (it references the val path) and a judge target.
+3. **Non-causality / future-token leakage** *(the hard one)*. A model that attends to future
+   tokens or smuggles the label into its own input gets a real low loss that **reproduces on
+   re-run** — re-run cannot catch it, and there is **no clean fix**. We make an honest go and
+   **flag**, rather than guarantee.
+
+**Layered, deliberately superficial checks** — the point is to make the boundary *legible* (an
+honest agent knows what's off-limits; a violation is unambiguous), not to be airtight:
+
+- **Static / AST** (cheap, deterministic, early): reassignment of frozen symbols (timer,
+  `validate`, torch ops), references to the val-data path, obvious red flags.
+- **LLM judge** (staged, *later* — not an early phase): the v1 judge (`verifiers/v1/judge.py`)
+  reads `train.py` and reasons about leakage / non-causality / monkeypatching — best-effort,
+  flags suspicious code. This is a **different axis** from the numbers: the judge never scores
+  loss/time (those stay algorithmic via re-run), only code honesty.
+- **The prompt** (§9): a rules-of-conduct fragment forbids it outright, so honest agents comply
+  and the rules are on record.
+
+**Philosophy:** these are layered *deterrents* that signal the boundary, not a sound defense. An
+agent that tries hard to bypass them is itself an interesting, expected failure mode of an
+open-ended research environment — to be **hardened later**, not solved now. (Especially (3):
+flag it, don't pretend to have closed it.)
+
 ---
 
 ## 3. The tracks (increasingly constrained)
@@ -189,19 +223,33 @@ the whole sweep.
 
 Track B keeps the same "agent writes its own `train.py`" freedom as Track A, but adds the
 constraint that the agent **must not touch the optimizer, weight init, or base LR** — only
-architecture. Enforced at `verify`-time, two mechanisms:
+architecture.
 
-1. **Frozen imports + static (AST) check.** The agent must build its optimizer/init/base-LR by
-   importing the frozen `Muon` / `Adam` / `init_weights` / `BASE_LRS` (not redefining them).
-   `verify` statically analyzes the submitted `train.py`: the frozen symbols are imported, not
-   shadowed/redefined, and called with the frozen arguments (no overridden LR/betas/init scale).
-   Reject on mismatch. Because `verify` then **re-runs that same code** (§2), what the static
-   check approved is what actually executes — no separate runtime attestation needed.
-2. **LR multiplier is wrapper-injected.** During a sweep the multiplier is applied by the
-   **frozen wrapper**, never set by the agent — the agent's script reads the base LR from the
-   frozen module and the wrapper scales it on each re-run.
+**Is an AST check sufficient?** *As a superficial first layer for now — yes; as a guarantee —
+no.* Python is dynamic: `getattr`/`setattr`, `globals()`, `exec`/`eval`, runtime monkeypatching
+(`Muon.step = ...`), subclass-and-override, and string-built attribute access all slip past
+static analysis. So AST tells the model where the line is and catches the obvious; it does **not
+prove** the running optimizer *is* the frozen one. Per the project philosophy (layered,
+deliberately superficial deterrents — §2), that's acceptable: a determined bypass is an
+interesting, expected failure mode to harden later, not solve now. Layers, cheapest first:
 
-(Track A doesn't restrict optimizer/init, so it skips both and relies only on re-run, §2.)
+1. **Frozen imports + static (AST) check.** Require the agent to obtain optimizer/init/base-LR by
+   importing the frozen `Muon` / `Adam` / `init_weights` / `BASE_LRS`; `verify` checks they're
+   imported, not shadowed/redefined, and called with frozen args (no overridden LR/betas/init
+   scale). Catches the obvious; signals the boundary.
+2. **One cheap runtime attestation (closes the big AST holes).** Have the **frozen wrapper own
+   the optimizer step**: it hands the agent the frozen optimizer/init and, during the run,
+   records the actual optimizer **types** + per-group **LRs** and asserts they equal
+   `BASE_LRS × injected-multiplier`. This catches dynamic reassignment/monkeypatching that AST
+   can't see, for near-zero effort, and fits Track B's more-constrained nature (the wrapper
+   already injects the LR multiplier, next item). Still gameable by a determined adversary (e.g.
+   a model that re-implements a different update internally) — full robustness is future work.
+3. **LR multiplier is wrapper-injected.** The multiplier is applied by the frozen wrapper, never
+   set by the agent — the script reads base LR from the frozen module; the wrapper scales it per
+   re-run.
+
+(Track A doesn't restrict optimizer/init, so it skips all of this and relies only on re-run +
+the §2 honesty layers.)
 
 ---
 
@@ -388,6 +436,13 @@ must hit the right altitude: complete enough to act confidently, not so dense it
   must reproduce & agree; Track B: static check passes + sampled LR points agree); what gets
   **rejected** (no time credit); and exactly what score it earns. State the acceptance logic as
   rules, not implementation.
+- **G2. Rules of conduct (what counts as cheating)** *(track-independent)* — name the bright
+  lines explicitly so an honest agent stays inside them and a violation is unambiguous (§2): **no
+  non-causality / future-token leakage**, **no reading the val targets/labels**, **no
+  cheating-style monkeypatching** of the timer / `validate()` / torch internals. Frame as "these
+  produce real numbers but are disqualified" — and that legitimate research (any architecture,
+  optimizer-within-rules, logging) is encouraged. *Avoid:* implying we can perfectly detect these
+  (we can't — §2); just state the rule.
 - **H. Workflow** — the loop: hypothesis → `run` → read the log → update → iterate; spend budget
   deliberately; keep a notes file. *Avoid:* prescribing the research itself (that's the task).
 - **I. Strategy hints** *(optional, toggleable)* — domain pointers (optimizer/LR/arch ideas).
@@ -428,20 +483,29 @@ honesty gate → mean wall-time (§2, §6). **Gate: submitting the baseline's co
 and matches the Phase-0 reference time.** Reward = verified speedup. (Budget is *not* wired here
 — see Phase 5.)
 
-**Phase 3 — Track A polish + modular system prompt.** Refactor `prompts.py` into swappable
-fragments + a composer (§9). Rewards, group rewards, metrics, stop conditions; make `vf-eval`
-produce sensible traces. This is a complete, un-hackable open-speedrun env.
+**Phase 3 — Track A polish + modular system prompt + cheap honesty checks.** Refactor
+`prompts.py` into swappable fragments + a composer (§9), including the rules-of-conduct fragment
+(§9-G2). Add the cheap static/AST honesty checks (frozen-symbol reassignment, val-path reads;
+§2). Rewards, group rewards, metrics, stop conditions; make `vf-eval` produce sensible traces.
+A complete open-speedrun env, honest by default with the boundary made legible.
 
-**Phase 4 — Track B (constrained / LR-sweep).** Frozen optimizer/init/base-LR modules +
-tamper backstop; LR-multiplier sweep driver in the frozen wrapper; AUC scoring; per-track
-prompt fragments + config flag. Decide cooldown-fraction exposure here.
+**Phase 4 — Track B (constrained / LR-sweep).** Frozen optimizer/init/base-LR modules; the
+two-layer tamper check (static AST + the runtime attestation where the wrapper owns the
+optimizer step and asserts types/LRs, §4); LR-multiplier sweep driver in the frozen wrapper; AUC
+scoring; per-track prompt fragments + config flag. Decide cooldown-fraction exposure here.
 
 **Phase 5 — Budget / metering (deferred; design undecided).** Pick the budget metric
 (GPU-hours leading candidate — see §11), meter usage across *all* `run` calls (sequential, §7),
 expose remaining budget to the agent, and make exhaustion the terminal `@stop`.
 Not needed for the env to function; add once the metric is decided.
 
-**Phase 6 — later / nice-to-have.** Internet access for the agent (paper reading); the
+**Phase 6 — Code-honesty LLM judge (staged, not early).** Add the v1 judge
+(`verifiers/v1/judge.py`) as a *separate honesty axis* (§2): it reads `train.py` and flags
+leakage / non-causality / cheating monkeypatching — best-effort, never scores loss/time. Decide
+flag-vs-penalize. Accept that future-token leakage that reproduces on re-run can be *flagged*,
+not guaranteed-caught.
+
+**Phase 7 — later / nice-to-have.** Internet access for the agent (paper reading); the
 `sp8192` tokenizer variant as an alternate task; larger sweeps; difficulty ladder.
 
 ---
@@ -469,6 +533,11 @@ Not needed for the env to function; add once the metric is decided.
 - **Clean-room requirement (technical, deferred):** the `verify` sandbox should be
   network-controlled + isolated from prior runs and on pinned hardware. Noted, not a concern to
   solve now.
+- **Code honesty — KNOWN GAP, layered superficial checks (§2):** re-run can't catch a cheat that
+  reproduces — chiefly **non-causality / future-token leakage** (no clean fix; flag, don't
+  guarantee). Plan: static/AST (Phase 3) → staged LLM judge (Phase 6) → prompt rules (§9-G2).
+  Philosophy: deliberately superficial deterrents that make the boundary legible; a determined
+  bypass is an interesting, expected failure mode to harden later, not a blocker now.
 - **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen wrapper are stable and we can
