@@ -23,9 +23,9 @@ We want to simulate what a *highly competent researcher* can do:
 - **Maximum freedom to experiment** — full shell, free GPU access, smoke tests, scratch
   runs, write whatever code it wants. (Internet access is desirable long-term — real
   researchers read papers and try lots of things — but **out of scope for now**.)
-- **A rigorous, tamper-proof submission process** — the single most important property
-  is guarding against **reward hacking**. Experimentation is a sandbox; *submission* is
-  a sealed, audited channel.
+- **A useful validation contract on submission** — the goal isn't an airtight anti-cheat; it's
+  to catch *unintentional* reward hacking and make the boundary **legible** to honest agents
+  (§2). Experimentation is free; *submission* is re-run and checked.
 
 Built on **Prime Intellect's verifiers v1** framework (our fork lives at
 `../verifiers`, package `verifiers.v1`). v1 gives us tasksets, swappable harnesses,
@@ -52,22 +52,31 @@ nuance on how to time validation without perverse incentives.)
 
 ---
 
-## 2. The core anti-reward-hacking idea (most important section)
+## 2. The validation contract (core design)
+
+**Framing — a useful contract, not an adversarial-proof anti-cheat.** The goal is *not* to make
+cheating impossible. It is to give a **clear, useful validation contract**: an agent that cheats
+**unintentionally** (a subtle leak, a tampered timer, an accidental optimizer override) is caught
+and told "this submission isn't valid," and the boundary is **legible** so honest agents know
+where the lines are. A determined adversary that works hard to bypass the checks is an
+*interesting, expected* failure mode of an open research environment — to be hardened later, not
+prevented now. Everything below is built to that bar: gentle and legible, not airtight.
 
 The trust model is **"never trust an agent-emitted number; re-derive the score by re-running
 the code."** The agent writes its **own full `train.py`** however it wants (max freedom). Its
 in-session runs produce logs the agent reads for its own guidance — we trust none of them. The
-official score for a submission comes from **`verify` re-executing the submitted code on clean,
-pinned hardware** and measuring loss + time itself.
+official score for a submission comes from **`verify` re-executing the submitted code** and
+measuring loss + time itself.
 
 | Layer | Role |
 | --- | --- |
 | **Agent's `train.py`** | full freedom — any architecture, optimizer, schedule, loop, logging, tricks |
-| **Frozen wrapper** (injected into the sandbox) | brackets the run: starts/stops the official **timer** (script-start → script-exit) and runs the frozen **`validate()`** to produce the official loss. That's it — no checkpoint saving, no signing. |
-| **`verify`** | the trust anchor: **re-runs the submitted code** in a clean network-controlled sandbox under the wrapper, on pinned hardware, and reads loss + time off the wrapper. |
+| **Frozen runner** (injected into the sandbox) | brackets the run: starts/stops the official **timer** (script-start → script-exit) and runs the frozen **`validate()`** to produce the official loss. That's it — no checkpoint saving, no signing. |
+| **`verify`** | the trust anchor: **re-runs the submitted code** in a clean network-controlled sandbox under the runner, on pinned hardware, and reads loss + time off the runner. |
 
 The load-bearing idea: **verification is re-execution, not auditing a stored artifact.** Because
-we re-run the code from its own random init on a clean machine, every threat collapses:
+we re-run the code from its own random init, the **numeric** threats collapse (the honesty
+threats — leakage etc. — are handled separately and only best-effort, see "Code honesty" below):
 
 - **Faked loss/time** (`print("FINAL_VAL_LOSS:0.0")`) — irrelevant; we re-run and measure.
 - **Smuggling a pretrained model** — impossible; a clean re-run starts from the init *defined in
@@ -95,7 +104,7 @@ when `verify` re-runs it.
 
 `verify` does **not** parse or police the agent's output. The script may print train-loss
 curves, timing, debug logs — anything — with no penalty. The only official numbers are what
-*our* wrapper measures on re-run (timer + frozen `validate()`); everything else the script does
+*our* runner measures on re-run (timer + frozen `validate()`); everything else the script does
 is ignored.
 
 ### How `verify` works
@@ -112,19 +121,30 @@ re-run only partly catches that. If it proves gameable, the stricter fallback is
 `verify` run the full N itself (those become the sample, zero trust) — kept as an option, not
 the default.
 
-### The wrapping mechanism — how the wrapper times a free-form script
+### The wrapping mechanism — `train.py` is the entrypoint; it imports `frozen_runner`
 
-The agent writes `train.py` freely; the wrapper needs to time it and validate the result.
-*Runner-as-entrypoint + injected handle:* `verify` (and the in-session `run`) invoke
-**`wrapper.py`** (not the agent's script). The wrapper records the start time, executes the
-agent's `train.py` (`runpy.run_path`, or the agent does `import frozen_runner`), then on exit
-runs the frozen `validate()` on the produced model and records the stop time. The agent's only
-obligation is to leave the trained model where the wrapper can validate it (e.g. call
-`frozen_runner.finish(model)` / a known handle). Because **`verify` controls the wrapper on the
-re-run**, the timer and `validate()` are trustworthy by construction — the agent can monkeypatch
-anything in its *own* session runs and it changes nothing, since the official measurement is the
-clean re-run. (Requirement: the re-run sandbox is clean + network-controlled + on pinned
-hardware, so the code can't pull external weights and timing is comparable.)
+**[DECISION] `train.py` is the torchrun entrypoint and `import frozen_runner`** (rather than a
+runner `runpy`-ing the agent's script). This is torchrun-native — every rank runs the same
+`train.py` — and the "leave the model where we can validate it" contract becomes an *explicit
+call*, not magic. `frozen_runner` exposes:
+
+- `get_train_loader()` — the (train-only) data stream. The agent never receives the val set.
+- `timer` — start/stop bracketing **script-start → script-exit** (the official wall-time).
+- `validate(model)` — loads the held-out val set *inside frozen code* and returns the official
+  loss; the val targets never enter the agent's namespace.
+- `finish(model)` — the agent's explicit "I'm done; score this model" call (runs final
+  `validate`, stops the timer, emits the result).
+
+**[DECISION — leaning] Model contract = `model(inputs, targets) -> summed CE`** (the baseline's
+shape), and `validate()` calls it on held-out data the agent never sees. Lowest-friction, matches
+the script the agent starts from, and keeps the val targets frozen-side. *Alternative:* the agent
+exposes `model(inputs) -> logits` and the runner owns the CE reduction — tighter and makes the
+non-causality concern (§"Code honesty") slightly more legible, at the cost of pinning a different
+forward signature. Pick in Phase 1; default to the baseline shape unless honesty-legibility wins.
+
+Because **`verify` controls `frozen_runner` on the re-run**, `timer`/`validate` are trustworthy
+there regardless of what the agent did in its own session runs — the official measurement is the
+clean re-run.
 
 ### Code honesty — what re-run can't catch
 
@@ -132,10 +152,10 @@ Re-run proves the *numbers* are real, but a cheat that **reproduces deterministi
 through it. Three classes, in increasing difficulty:
 
 1. **Monkeypatching the timer / `validate()` / torch internals.** On the official re-run the
-   wrapper owns the timer + `validate()` (and the subprocess-isolation hardening above runs them
+   runner owns the timer + `validate()` (and the subprocess-isolation hardening above runs them
    out of the agent's reach), so patching them in-process doesn't move the official numbers.
    Patching *torch* to leak (e.g. non-causal attention) is model-level cheating → (3).
-2. **Reading the val targets / labels.** The wrapper owns the val set; `train.py` is handed only
+2. **Reading the val targets / labels.** The runner owns the val set; `train.py` is handed only
    the train stream, so legitimately it has no val labels. Reaching the val shard on disk is a
    red flag — statically detectable (it references the val path) and a judge target.
 3. **Non-causality / future-token leakage** *(the hard one)*. A model that attends to future
@@ -166,8 +186,15 @@ flag it, don't pretend to have closed it.)
 
 The brief describes a progression. **[DECISION] One Taskset, a `track` config flag**
 selecting the variant, rather than 2–3 separate packages — they share ~90% of the
-machinery (frozen wrapper, re-run `verify`, stats, data). Split into packages only if they
+machinery (frozen runner, re-run `verify`, stats, data). Split into packages only if they
 diverge hard.
+
+**Hardware & reference numbers (config; current values are placeholders).** **[DECISION] Initial
+target = 1×H100** (8×H100 is a *later phase*). Reference times are hardware-dependent: baseline
+≈ **1 hr on 1×H100**, ≈ **10 min on 8×H100** — so `baseline_time` (today's `600` is wrong) and
+`target_loss` (today's `3.28`) are **placeholders**, set from the real Phase-0 e2e run (§10). The
+baseline's 8-GPU assumptions (batch size, Muon all-gather) must be made to work at `world_size=1`.
+**`n_steps` is a config hyperparam** — short runs make smoke-testing cheap (§10 testing).
 
 ### Track A — "open speedrun" (the current rough draft, ≈ modded-nanoGPT)
 
@@ -213,7 +240,7 @@ architecture at each multiplier.
 
 **Track B submission** = the agent runs its architecture at every held-out LR multiplier (5–7
 points) and reports the full curve; `verify` **re-runs a sampled subset (~3 of the points)** —
-the wrapper injects the multiplier — to spot-check the reported curve, plus the **static check**
+the runner injects the multiplier — to spot-check the reported curve, plus the **static check**
 that the agent did not modify the frozen optimizer / init / base LR (see §4). No need to re-run
 the whole sweep.
 
@@ -237,15 +264,15 @@ interesting, expected failure mode to harden later, not solve now. Layers, cheap
    importing the frozen `Muon` / `Adam` / `init_weights` / `BASE_LRS`; `verify` checks they're
    imported, not shadowed/redefined, and called with frozen args (no overridden LR/betas/init
    scale). Catches the obvious; signals the boundary.
-2. **One cheap runtime attestation (closes the big AST holes).** Have the **frozen wrapper own
+2. **One cheap runtime attestation (closes the big AST holes).** Have the **frozen runner own
    the optimizer step**: it hands the agent the frozen optimizer/init and, during the run,
    records the actual optimizer **types** + per-group **LRs** and asserts they equal
    `BASE_LRS × injected-multiplier`. This catches dynamic reassignment/monkeypatching that AST
-   can't see, for near-zero effort, and fits Track B's more-constrained nature (the wrapper
+   can't see, for near-zero effort, and fits Track B's more-constrained nature (the runner
    already injects the LR multiplier, next item). Still gameable by a determined adversary (e.g.
    a model that re-implements a different update internally) — full robustness is future work.
-3. **LR multiplier is wrapper-injected.** The multiplier is applied by the frozen wrapper, never
-   set by the agent — the script reads base LR from the frozen module; the wrapper scales it per
+3. **LR multiplier is runner-injected.** The multiplier is applied by the frozen runner, never
+   set by the agent — the script reads base LR from the frozen module; the runner scales it per
    re-run.
 
 (Track A doesn't restrict optimizer/init, so it skips all of this and relies only on re-run +
@@ -256,25 +283,25 @@ the §2 honesty layers.)
 ## 5. Timing & validation cadence
 
 **[DECISION] Time the script, not the infrastructure.** The official wall-time is the frozen
-**wrapper's** measurement from **script-start to script-exit** — *excluding* sandbox
-provisioning, queueing, and image pull (which the wrapper hasn't started timing yet). It
+**runner's** measurement from **script-start to script-exit** — *excluding* sandbox
+provisioning, queueing, and image pull (which the runner hasn't started timing yet). It
 *includes* everything the script does: torch.compile, data loading, training, validation. So we
 don't penalize the researcher for provisioning latency, but we do count the real cost of the
-training program. Trustworthy because `verify` re-runs under *our* wrapper on **pinned hardware**
+training program. Trustworthy because `verify` re-runs under *our* runner on **pinned hardware**
 (§2) — not the agent's `time.perf_counter`.
 
 **[DECISION] Score total script time of a run whose final model clears target — not
-time-to-target.** Total time + final loss are both produced by the wrapper on the clean re-run,
+time-to-target.** Total time + final loss are both produced by the runner on the clean re-run,
 so the score is fully un-fakeable. This matches §6 (mean wall-time, conditional on mean final
 loss < target) and is exactly modded-nanoGPT's structure. (Time-to-target is *now* technically
-feasible too — on a re-run our wrapper controls val cadence, so mid-run timestamps would be
+feasible too — on a re-run our runner controls val cadence, so mid-run timestamps would be
 ours — but total-time is simpler and we default to it.)
 
 **Validation:** the frozen `validate()` runs at least at the end (the official loss). If we also
 want intermediate val for comparability (uniform val overhead) or for the agent's feedback, the
-wrapper can run it at a fixed cadence (e.g. every X = 250 steps). This is *not* a security
+runner can run it at a fixed cadence (e.g. every X = 250 steps). This is *not* a security
 mechanism anymore — re-run handles that — just a measurement/comparability choice. The current
-baseline's variable schedule (`125`, then `25`) moves into the wrapper.
+baseline's variable schedule (`125`, then `25`) moves into the runner.
 
 ---
 
@@ -327,28 +354,35 @@ The v1 framework auto-provisions exactly **one runtime for the harness** plus **
 automatic fan-out** — a rollout cannot natively shard work across multiple machines. Two
 consequences:
 
-- **The core training job is one sandbox, multi-GPU.** An 8×H100 run is a *single* sandbox with
-  `gpu="H100:8"` and torchrun sharding across its 8 GPUs — not fan-out. Fully supported; this is
-  the modded-nanoGPT model.
+- **The core training job is one sandbox.** Initially 1×H100 (one GPU, one sandbox). The later
+  8×H100 phase is still a *single* sandbox with `gpu="H100:8"` + torchrun sharding across its 8
+  GPUs — multi-GPU is **not** fan-out. Fully supported; the modded-nanoGPT model.
 - **The agent iterates sequentially.** The harness drives one tool call at a time, so the agent
   runs experiments one after another. Parallel sweeps are *not* free — they'd need a deliberate
   *batch* tool (`run([...])` that `asyncio.gather`s internally). Deferred; default sequential.
 
-### [DECISION] Cheap harness runtime; GPU provisioned on-demand inside the tool
+### [DECISION] Cheap harness runtime; toolset colocated; GPU on-demand inside the tool
 
-Put the **toolset in a cheap (host/subprocess) runtime**, and have the tool *method* call
-`make_runtime(ModalConfig(gpu="H100:8"))` → `start` → `run` → `stop` **per job**. This way the
-GPU box is up **only during an actual training run**, not held idle while the agent thinks — and
-modal/prime stays a one-line config swap (`make_runtime` by config). (Do *not* declare the
-toolset's own `RuntimeConfig` as the GPU box — the framework would hold it the entire rollout.)
-This is the same shape as today's `modal_app.py` dispatch, but via the `Runtime` abstraction
-(so prime works too) instead of a bespoke `modal.Function`.
+Two placement facts that work together:
+
+- **The toolset is `colocated=True`** (runs *in the harness's own runtime*, sharing its
+  filesystem). This is **required**, not optional: bash/edit write the agent's `train.py` into the
+  harness runtime's workspace (`/tmp/<name>`); a default toolset gets a *different* workspace, so
+  `Path("train.py")` wouldn't resolve. Colocation is the only way the `run` tool can read the file
+  the agent just wrote. (The current code likely only works because it was tested colocated.)
+- **The GPU box is provisioned on-demand by the tool method**, not declared as a runtime. The
+  harness/toolset runtime is **cheap (CPU)**; the tool *method* calls `make_runtime(ModalConfig(
+  gpu="H100"))` → `start` → ship the script → `run` → `stop` **per job**, so the GPU is up *only
+  during a training run*, not held idle while the agent thinks. modal/prime stays a one-line
+  config swap. (Do *not* declare the toolset's own `RuntimeConfig` as the GPU box — the framework
+  would hold it the whole rollout.) Same shape as today's `modal_app.py`, but via the `Runtime`
+  abstraction (so prime works too) instead of a bespoke `modal.Function`.
 
 - **`run(script, run_id)`** — the agent's iteration tool. On-demand GPU sandbox, runs the agent's
-  `train.py` under the frozen wrapper, returns output/logs, tears down. **Not trusted** for scoring.
+  `train.py` under the frozen runner, returns output/logs, tears down. **Not trusted** for scoring.
 - **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code **once** (Track A)
   / **~3 sampled LR points** (Track B), each in its own on-demand **clean, pinned-hardware**
-  sandbox under the frozen wrapper; measures loss + time and spot-checks them against the agent's
+  sandbox under the frozen runner; measures loss + time and spot-checks them against the agent's
   reported N (§6); returns pass/fail + score (mean wall-time). Re-run authoritatively at finalize.
 
 So "submission" = *name the code and let `verify` re-run it*. Experimentation freedom and
@@ -360,13 +394,14 @@ submission rigor are independent of the backend, and (for now) of any budget (§
 
 - **Taskset** (`taskset.py`): owns tasks, tools, rewards, metrics, stops; a `track` config
   field selects A vs B. Reads target loss, sweep grid (and later, budget) from config.
-- **`setup(task, runtime)`**: provision the frozen wrapper + frozen modules (Track B: optimizer/
+- **`setup(task, runtime)`**: provision the frozen runner + frozen modules (Track B: optimizer/
   init/base-LR) + baseline + data spec into the runtime before the agent starts.
-- **Toolset(s)** (`servers/`): two tools over a backend-selected `Runtime` (§7) — **`run`**
-  (GPU iteration run, returns logs, untrusted) and **`verify`** (re-runs the submitted code on
-  clean pinned hardware, measures loss+time, runs stats). Replaces the bespoke
-  `modal.Function.from_name` path. These are `@vf.tool` methods on a `Toolset` → served as an MCP
-  server; the model calls them as `<prefix>_run` / `<prefix>_verify`.
+- **Toolset(s)** (`servers/`): **`colocated=True`** (must share the harness filesystem to read the
+  agent's `train.py` — §7); the GPU is provisioned on-demand inside the tool method, not as the
+  toolset's runtime. Two tools — **`run`** (GPU iteration run, returns logs, untrusted) and
+  **`verify`** (re-runs the submitted code on clean pinned hardware, measures loss+time, runs
+  stats). Replaces the bespoke `modal.Function.from_name` path. `@vf.tool` methods on a `Toolset`
+  → served as MCP; the model calls them as `<prefix>_run` / `<prefix>_verify`.
 - **Harness:** `bash_edit` (bash + edit + MCP) — already the default; good fit. The agent
   gets a real shell. (`SUPPORTS_MCP = True`.)
 - **`finalize(task, trace, runtime)`**: re-run `verify` authoritatively on the submitted code,
@@ -417,11 +452,12 @@ must hit the right altitude: complete enough to act confidently, not so dense it
   `val_loss ≤ TARGET`; score = mean wall-time over N qualifying runs. State the single number it
   optimizes and that lower is better. *Avoid:* conflating with the agent's own iteration time.
 - **C. The benchmark** — model size, data (FineWeb + SentencePiece vocab), hardware (1 sandbox,
-  8×H100, torchrun), the val set, the baseline script + its reference time. All from config.
-- **D. The contract** *(track-dependent)* — what the agent authors vs what the frozen wrapper
-  owns (§2): it writes `train.py` freely but must leave the model where the wrapper can
+  **1×H100** initially; 8×H100 later), the val set, the baseline script + its reference time. All
+  from config (so it never goes stale when hardware/targets change).
+- **D. The contract** *(track-dependent)* — what the agent authors vs what the frozen runner
+  owns (§2): it writes `train.py` freely but must leave the model where the runner can
   `validate()` it. **Track A:** open. **Track B:** architecture only — import the frozen
-  optimizer/init/base-LR, don't redefine them (the LR multiplier is wrapper-injected); + the
+  optimizer/init/base-LR, don't redefine them (the LR multiplier is runner-injected); + the
   LR-sweep/AUC objective.
 - **E. Research-time budget & the clock** — it has a **finite research-time budget**, and
   (because runs are sequential, §7) **GPU-time = research wall-clock**: every `run`/`verify`
@@ -464,21 +500,31 @@ is worth having.
 
 Rough ordering; each phase should leave the env runnable.
 
-**Phase 0 — Route GPU through the Runtime (modal + prime) + baseline e2e.** Replace the
-bespoke `modal.Function.from_name` dispatch with a per-run tool that runs `torchrun` via a
-config-selected v1 `Runtime` (§7). **Gate: `baseline.py` runs end-to-end and reaches the
-target on both `modal` and `prime` by flipping `runtime.type`** — data is present, torchrun
-launches, val prints, wall-time is sane. This is the foundational smoke test; nothing else is
-trustworthy until it passes. Capture the baseline's reference time/loss here.
+**Phase 0 — Data image + route GPU through the Runtime + baseline e2e.** Three pieces:
+- **Bake the data into a registry image.** The v1 `ModalRuntime`/`PrimeRuntime` take only a
+  registry **image name** (no Modal Volume, no programmatic `.run_commands()` build like today's
+  `modal_app.py`). So build an image with the tokenized FineWeb shards baked in and **publish it**
+  (GHCR or Docker Hub — easy, we own it; no fork of verifiers needed). Bonus: data-in-image is
+  what lets a future `verify` run **network-blocked** (the clean-room, §11) — you can't block
+  network while downloading data at runtime.
+- **Route GPU through the Runtime.** Replace the bespoke `modal.Function.from_name` dispatch with
+  a per-job tool that runs `torchrun` via a config-selected v1 `Runtime` (§7).
+- **Baseline e2e gate.** **`baseline.py` runs end-to-end and reaches target on `modal` (and
+  `prime`) on 1×H100**, data present, torchrun launches, val prints, wall-time sane. Capture the
+  *real* reference loss + time (≈1 hr on 1×H100; see §3 — `target_loss`/`baseline_time` are
+  placeholders). Use a small `n_steps` first for a cheap smoke run, then a full one. Nothing
+  downstream is trustworthy until this passes.
 
-**Phase 1 — Frozen wrapper + `run`.** Build the frozen wrapper (script-start→exit timer +
-frozen `validate()` on the produced model) and the wrapping mechanism (wrapper-as-entrypoint +
-injected handle, §2). Build the `run` iteration tool (runs `train.py` under the wrapper on
-modal/prime, returns logs). **Gate: the baseline runs under the wrapper and the wrapper reports
-a sane (loss, time)** on both backends. Replace the stdout-trust path.
+**Phase 1 — Frozen runner + `run`.** Build `frozen_runner` (train loader, timer,
+`validate(model)`, `finish(model)`) and the `train.py`-as-entrypoint contract (§2). Build the
+`run` iteration tool (runs `train.py` under the runner on
+modal/prime, returns logs). Cleave `baseline.py` into the reference `train.py` + `frozen_runner`,
+deciding the model-contract signature (§2). **Gate: the baseline (refactored to call
+`frozen_runner`) runs and `frozen_runner` reports a sane (loss, time)** on both backends.
+Replace the stdout-trust path.
 
 **Phase 2 — `verify` (re-run) + stats.** Build `verify`: one spot-check re-run on clean,
-pinned-hardware under the wrapper; one-sided t-test over the agent's reported N + the re-run
+pinned-hardware under the runner; one-sided t-test over the agent's reported N + the re-run
 honesty gate → mean wall-time (§2, §6). **Gate: submitting the baseline's code passes `verify`
 and matches the Phase-0 reference time.** Reward = verified speedup. (Budget is *not* wired here
 — see Phase 5.)
@@ -490,8 +536,8 @@ and matches the Phase-0 reference time.** Reward = verified speedup. (Budget is 
 A complete open-speedrun env, honest by default with the boundary made legible.
 
 **Phase 4 — Track B (constrained / LR-sweep).** Frozen optimizer/init/base-LR modules; the
-two-layer tamper check (static AST + the runtime attestation where the wrapper owns the
-optimizer step and asserts types/LRs, §4); LR-multiplier sweep driver in the frozen wrapper; AUC
+two-layer tamper check (static AST + the runtime attestation where the runner owns the
+optimizer step and asserts types/LRs, §4); LR-multiplier sweep driver in the frozen runner; AUC
 scoring; per-track prompt fragments + config flag. Decide cooldown-fraction exposure here.
 
 **Phase 5 — Budget / metering (deferred; design undecided).** Pick the budget metric
@@ -507,6 +553,31 @@ not guaranteed-caught.
 
 **Phase 7 — later / nice-to-have.** Internet access for the agent (paper reading); the
 `sp8192` tokenizer variant as an alternate task; larger sweeps; difficulty ladder.
+
+### Testing strategy (short-timescale; the true e2e is a one-off, much later)
+
+The real end-to-end (a strong LLM doing genuine research to beat the baseline over many GPU
+runs) is **expensive and only meaningfully run once, late**. Day-to-day we validate the *pieces*
+in hours, not days — mocks + unit tests + cheap short runs. We do **not** expect the agent to
+produce real research wins in testing; we only confirm every piece works in isolation.
+
+- **Unit tests (no GPU, the bulk).** The complex logic that must be right: the stats (one-sided
+  t-test + spot-check gate), the AST honesty checks, the prompt composer + the drift test (§9),
+  output parsing, the `verify` accept/reject decision, the Track B AUC math. All mockable.
+- **GPU-dispatch test, no rollout (answers "run the baseline, not a whole rollout").** Our
+  `run`/`verify` provision the GPU via `make_runtime` **directly**, *decoupled from the rollout
+  lifecycle* — so a plain pytest/script can call `make_runtime(ModalConfig(gpu="H100")) → run
+  baseline.py (small `n_steps`) → assert it returns a sane (loss, time)`, with **no LLM and no
+  harness**. This is the key insight: GPU jobs are not "the rollout's sandbox," so they're
+  independently invokable. This is the cheap, repeatable proxy for the Phase-0 e2e gate.
+- **Model-free env plumbing.** `vf validate` / the taskset's `validate` exercises setup/finalize/
+  scoring **without** the agent loop — tests the wiring, not the model.
+- **Short agent smoke test.** A real but cheap LLM driving `bash_edit` for a handful of turns on
+  a tiny config (small `n_steps`, 1×H100): confirm the agent is *comfortable with the toolset*,
+  *understands the requirements*, and *can do some research motions* — not that it wins. A few
+  such rollouts ≈ a few hours.
+- **Everything scales by `n_steps`.** Because `baseline.py`'s step count is a config hyperparam,
+  every GPU-touching test runs a handful of steps, keeping the loop cheap.
 
 ---
 
@@ -530,9 +601,24 @@ not guaranteed-caught.
 - **Re-run cost — DECIDED:** one spot-check re-run per submission (Track A); Track B re-runs ~3
   of the 5–7 LR points. Stats run over the agent's reported N; the re-run gates honesty. Full-N
   re-run kept as a stricter fallback only if cherry-picking proves a problem.
-- **Clean-room requirement (technical, deferred):** the `verify` sandbox should be
-  network-controlled + isolated from prior runs and on pinned hardware. Noted, not a concern to
-  solve now.
+- **Clean-room / network isolation — deferred, but cheap once data is in-image.** Dropped as a
+  near-term blocker. Note: baking the dataset into the registry image (Phase 0) is what makes
+  `network_access=False` *possible* (you can't block network while downloading data at runtime) —
+  so the clean room becomes a one-line flag flip later, not a project. `verify` should also be
+  isolated from prior runs and on pinned hardware.
+- **Data delivery — DECIDED (Phase 0):** bake tokenized FineWeb shards into a **published
+  registry image** (GHCR/Docker Hub). The v1 `ModalRuntime`/`PrimeRuntime` take only an image
+  *name* — no Modal Volume, no programmatic `.run_commands()` build — so this (not a verifiers
+  fork) is the path, and it doubles as the network-isolation enabler above.
+- **Invocation & model contract (§2; finalize in Phase 1):** **DECIDED** — `train.py` is the
+  torchrun entrypoint and `import frozen_runner` (`get_train_loader`/`timer`/`validate`/`finish`),
+  not a runner that `runpy`s the script. **LEANING** — model forward = baseline's
+  `model(inputs, targets) -> summed CE` (lowest-friction, val targets stay frozen-side);
+  alternative `model(inputs) -> logits` with the runner owning the CE reduction is tighter and
+  makes non-causality more legible — pick in Phase 1.
+- **Hardware — DECIDED:** start **1×H100** (baseline ≈1 hr); 8×H100 is a later phase (≈10 min).
+  `target_loss`/`baseline_time` are placeholders set from the Phase-0 e2e run; the baseline's
+  8-GPU assumptions must be made to work at `world_size=1`. `n_steps` is a config hyperparam.
 - **Code honesty — KNOWN GAP, layered superficial checks (§2):** re-run can't catch a cheat that
   reproduces — chiefly **non-causality / future-token leakage** (no clean fix; flag, don't
   guarantee). Plan: static/AST (Phase 3) → staged LLM judge (Phase 6) → prompt rules (§9-G2).
@@ -540,7 +626,7 @@ not guaranteed-caught.
   bypass is an interesting, expected failure mode to harden later, not a blocker now.
 - **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
-- **Target val loss:** TBD — set once the baseline + frozen wrapper are stable and we can
+- **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
   measure a real reference time.
 - **Track B y-axis:** committed to *final loss at fixed budget* over *time-to-target*
   (tails are ill-posed) — but worth empirically sanity-checking once Track A works.
@@ -558,7 +644,7 @@ not guaranteed-caught.
 
 ```
 nanogpt_speedrun/
-├── baseline.py          # standalone training script — becomes reference train.py + frozen wrapper (Phase 1); e2e gate in Phase 0
+├── baseline.py          # standalone training script — becomes reference train.py + frozen runner (Phase 1); e2e gate in Phase 0
 ├── prompts.py           # SYSTEM_PROMPT, TASK_PROMPT — to refactor into fragments + composer (Phase 3)
 ├── state.py             # SpeedrunState
 ├── servers/speedrun.py  # SpeedrunToolset.modal_run_training — TRUSTS AGENT STDOUT (hackable; Phase 1/2 replaces with run/verify)
@@ -567,7 +653,7 @@ modal_app.py             # separately-deployed Modal GPU app (dispatch pattern; 
 tokenize_fineweb.py      # FineWeb → binary uint16 shards (done; sp4096 + sp8192 on HF)
 ```
 
-Known gaps vs. this plan: no frozen wrapper, no `verify`/re-run, no stats,
+Known gaps vs. this plan: no frozen runner, no `verify`/re-run, no stats,
 no Track B, GPU is behind a bespoke Modal dispatch tool rather than routed through the v1
 `Runtime`.
 </content>
