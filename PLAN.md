@@ -109,12 +109,15 @@ is ignored.
 
 ### How `verify` works
 
-**[DECISION] Single spot-check re-run.** The agent runs its script N times itself and reports
-the losses + times; `verify` re-runs the code **once** on clean pinned hardware and accepts only
-if the re-run's loss is within ~1–2 std of the claimed distribution *and* its time agrees. One
-run per submission — cheap, and enough to catch fabrication (a script that prints fake numbers
-or relies on smuggled state won't reproduce). The §6 stats run over the agent's reported N;
-the re-run gates them. Score = reported mean wall-time (honest because the re-run checks it).
+**[DECISION] The headline score *is* the agent's submitted artifact; `verify` can only
+nullify it.** The agent runs its script N times itself and submits that artifact (its reported
+losses + times). **The score is computed from the agent's N** — mean wall-time, conditional on
+its N passing the loss test (§6). `verify` does **one** spot-check re-run on clean pinned
+hardware whose *only* job is a binary gate: if the re-run's loss is within ~1–2 std of the
+claimed distribution *and* its time agrees, the artifact stands as scored; if it diverges, the
+result is **nullified** (rejected, no credit — caught fabrication). The re-run does **not**
+replace the agent's numbers; it just decides whether to keep or void them. Cheap (one run), and
+enough to catch a script that prints fake numbers or relies on smuggled state.
 
 *Residual:* the agent could report its best K of many runs (an optimistic distribution); one
 re-run only partly catches that. If it proves gameable, the stricter fallback is to have
@@ -130,17 +133,18 @@ call*, not magic. `frozen_runner` exposes:
 
 - `get_train_loader()` — the (train-only) data stream. The agent never receives the val set.
 - `timer` — start/stop bracketing **script-start → script-exit** (the official wall-time).
-- `validate(model)` — loads the held-out val set *inside frozen code* and returns the official
-  loss; the val targets never enter the agent's namespace.
+- `validate(model)` — loads the held-out val set *inside frozen code*, calls `model(inputs) ->
+  logits`, and computes the CE **itself**; the val targets never enter the agent's namespace.
 - `finish(model)` — the agent's explicit "I'm done; score this model" call (runs final
   `validate`, stops the timer, emits the result).
 
-**[DECISION — leaning] Model contract = `model(inputs, targets) -> summed CE`** (the baseline's
-shape), and `validate()` calls it on held-out data the agent never sees. Lowest-friction, matches
-the script the agent starts from, and keeps the val targets frozen-side. *Alternative:* the agent
-exposes `model(inputs) -> logits` and the runner owns the CE reduction — tighter and makes the
-non-causality concern (§"Code honesty") slightly more legible, at the cost of pinning a different
-forward signature. Pick in Phase 1; default to the baseline shape unless honesty-legibility wins.
+**[DECISION] Model contract = `model(inputs) -> logits`; `frozen_runner` owns the val CE.** The
+model's forward returns logits; **the agent's code never touches validation or val targets**, and
+`validate()` computes cross-entropy against the held-out labels frozen-side. Rationale: keeps the
+loss reduction *ours* (which makes the non-causality concern, §"Code honesty", more legible) and
+the val targets entirely out of the agent's hands. The agent still computes its *training* loss
+however it likes (CE from the same logits — a one-liner). Mild cost: `validate` chunks the logits
+to bound memory (vocab×seq×batch). (We can revisit a `(inputs, targets)->loss` split later.)
 
 Because **`verify` controls `frozen_runner` on the re-run**, `timer`/`validate` are trustworthy
 there regardless of what the agent did in its own session runs — the official measurement is the
@@ -317,8 +321,10 @@ losses + times; `verify` does **one** spot-check re-run to confirm they're hones
   formula/snippets — reuse that approach.
 - **Spot-check gate:** the single `verify` re-run must land within ~1–2 std of the reported
   loss distribution and its time must agree — else reject (caught fabrication).
-- **Score:** **mean wall-time across the N runs** — *only valid if the loss test + spot-check
-  pass*; otherwise rejected (no time credit).
+- **Score (headline):** the **mean wall-time over the agent's own N** — computed from the
+  *submitted artifact*, not from our re-run. The loss test + spot-check are pass/fail **gates**:
+  pass → the artifact's number stands; fail → **nullified** (no credit). `verify` never produces
+  the score, only keeps-or-voids it (§2).
 - **Min N:** enforce a floor (TBD, e.g. ≥ 3–5) so the test has power.
 
 The agent's end goal: a script whose mean loss clears the target in the least mean wall-time.
@@ -370,23 +376,77 @@ Two placement facts that work together:
   harness runtime's workspace (`/tmp/<name>`); a default toolset gets a *different* workspace, so
   `Path("train.py")` wouldn't resolve. Colocation is the only way the `run` tool can read the file
   the agent just wrote. (The current code likely only works because it was tested colocated.)
-- **The GPU box is provisioned on-demand by the tool method**, not declared as a runtime. The
-  harness/toolset runtime is **cheap (CPU)**; the tool *method* calls `make_runtime(ModalConfig(
-  gpu="H100"))` → `start` → ship the script → `run` → `stop` **per job**, so the GPU is up *only
-  during a training run*, not held idle while the agent thinks. modal/prime stays a one-line
-  config swap. (Do *not* declare the toolset's own `RuntimeConfig` as the GPU box — the framework
-  would hold it the whole rollout.) Same shape as today's `modal_app.py`, but via the `Runtime`
-  abstraction (so prime works too) instead of a bespoke `modal.Function`.
+- **The GPU box is provisioned on-demand by the tool method** (the **dev/host path**), not
+  declared as the toolset's runtime. The harness/toolset runtime is **cheap (CPU)**; the tool
+  *method* calls `make_runtime(ModalConfig(gpu="H100"))` → `start` → ship the script → `run` →
+  `stop` **per job**, so the GPU is up only during a run. (Do *not* declare the toolset's own
+  `RuntimeConfig` as the GPU box — the framework would hold it the whole rollout.) Same shape as
+  today's `modal_app.py`, but via the `Runtime` abstraction (so prime works too). **In *training*
+  this differs — the iteration GPU is a warm rollout box; see "Dev vs training" below.**
 
-- **`run(script, run_id)`** — the agent's iteration tool. On-demand GPU sandbox, runs the agent's
-  `train.py` under the frozen runner, returns output/logs, tears down. **Not trusted** for scoring.
+- **`run(script, run_id)`** — the agent's iteration tool. Runs the agent's `train.py` under the
+  frozen runner, returns output/logs. **Not trusted** for scoring.
 - **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code **once** (Track A)
-  / **~3 sampled LR points** (Track B), each in its own on-demand **clean, pinned-hardware**
-  sandbox under the frozen runner; measures loss + time and spot-checks them against the agent's
-  reported N (§6); returns pass/fail + score (mean wall-time). Re-run authoritatively at finalize.
+  / **~3 sampled LR points** (Track B) in a **fresh, clean, pinned-hardware** box (host-spawned,
+  below); spot-checks against the agent's reported N and **nullifies or keeps** the artifact (§6).
 
 So "submission" = *name the code and let `verify` re-run it*. Experimentation freedom and
 submission rigor are independent of the backend, and (for now) of any budget (§11).
+
+### [DECISION] One training-run path (SSOT) — used by `verify`, by `run`, and by us
+
+Two layers, one source of truth:
+
+- **Inner (invariant): `frozen_runner` runs `train.py` and emits `(loss, time)`** on whatever box
+  it's on. This is the contract every run shares.
+- **Outer: `run_training_job(code, runtime_cfg, n_steps?, lr_mult?)`** = `make_runtime(GPU)` →
+  `start` → write `code` + `frozen_runner` → run the inner → read back → `stop`. A **fresh box per
+  call** (clean).
+
+`run_training_job` (fresh box) is used by the authoritative **`verify`**, by the agent's
+**dev-mode `run`**, and by **us running `baseline.py`** (Phase-0 gate + GPU-dispatch test, §10).
+The only exception is **training-mode iteration**, which runs the *inner* `frozen_runner` on the
+**warm rollout box** instead of spawning (below) — same inner contract, no fresh box. So the path
+that re-runs the agent's code is the same one that runs the baseline: get it right once.
+
+### Where `verify` runs — host-side, so there's no nesting
+
+**The authoritative `verify` runs in the taskset's `finalize`/scoring, on the env-server host**
+(which holds the Modal/Prime creds), not inside the agent's sandbox. So it calls
+`run_training_job` to spawn a **fresh, clean** GPU box directly from the host — **no nested
+provisioning**, ever. This is the trust anchor and it's the same in dev and training. (A fresh
+box is also why warm-box state-leak in the agent's iteration can't taint the score — see below.)
+
+### Dev vs training — where the *iteration* GPU comes from (the one friction point)
+
+The `run` tool (iteration) is the only part whose placement differs by deployment:
+
+- **Local `vf-eval` / dev — clean.** Harness runtime = **subprocess (host)**. The agent's bash +
+  the colocated `run` tool execute on your machine, which has Modal creds, so `run_training_job`
+  spawns GPU boxes trivially. No nesting.
+- **prime-rl training — the friction.** The harness runs **inside a Prime sandbox** (isolation
+  for the agent's arbitrary bash). A colocated `run` tool spawning a Modal/Prime GPU box from in
+  there means **nested provisioning** — creds + SDK + network *inside* the agent's sandbox, where
+  the agent could read/abuse the creds (cost attack, exfiltration). This is the real wrinkle.
+
+**[DECISION — lean] For training, give the rollout one warm GPU box, don't nest.** Provision a
+single GPU box for the rollout (the framework provisions it from the host; the harness runs in it
+or attaches to it) and **reuse it across the agent's iteration runs**. Trade-offs, and why they're
+acceptable here:
+
+- *Pro:* no creds in the agent's sandbox, no nested SDK, operationally simple; the agent can even
+  shell the box directly ("researcher with a workstation").
+- *Con — holds the H100 during thinking:* tolerable, especially at 1×H100, and the agent iterates
+  sequentially anyway. (If idle cost ever dominates, the alternative is nested on-demand spawn
+  with creds injected into the sandbox — noted, not preferred.)
+- *Con — state leaks between iteration runs* (same filesystem): **harmless**, because iteration
+  is untrusted and the **headline score is the agent's artifact re-checked by the host-side fresh
+  box** (§6). In fact the clean-box spot-check is exactly what catches an agent that exploited
+  warm-box leakage (e.g. cached a model) — its reported numbers won't reproduce on the fresh box.
+
+Net: **`verify` is always a fresh host-spawned box (clean, no nesting); the agent's iteration in
+training rides a warm rollout box.** Dev collapses both onto the host. The SSOT `run_training_job`
+is identical underneath.
 
 ---
 
@@ -523,8 +583,10 @@ Rough ordering; each phase should leave the env runnable.
       we still bake into an image and push to GHCR/Docker Hub. (The Dockerfile can `snapshot_
       download` from HF at build time, or just `COPY` the **already-local** shards in — the data
       is downloaded locally, so the build is straightforward either way.)
-- **Route GPU through the Runtime.** Replace the bespoke `modal.Function.from_name` dispatch with
-  a per-job tool that runs `torchrun` via a config-selected v1 `Runtime` (§7).
+- **Build the SSOT run path.** `run_training_job(code, runtime_cfg)` — `make_runtime` a fresh GPU
+  box, run `torchrun` via a config-selected v1 `Runtime`, return `(loss, time, logs)` (§7).
+  Replaces the bespoke `modal.Function.from_name` dispatch; this single path serves baseline,
+  `run`, and `verify`.
 - **Baseline e2e gate.** **`baseline.py` runs end-to-end and reaches target on `modal` (and
   `prime`) on 1×H100**, data present, torchrun launches, val prints, wall-time sane. Capture the
   *real* reference loss + time (≈1 hr on 1×H100; see §3 — `target_loss`/`baseline_time` are
@@ -532,18 +594,18 @@ Rough ordering; each phase should leave the env runnable.
   downstream is trustworthy until this passes.
 
 **Phase 1 — Frozen runner + `run`.** Build `frozen_runner` (train loader, timer,
-`validate(model)`, `finish(model)`) and the `train.py`-as-entrypoint contract (§2). Build the
-`run` iteration tool (runs `train.py` under the runner on
-modal/prime, returns logs). Cleave `baseline.py` into the reference `train.py` + `frozen_runner`,
-deciding the model-contract signature (§2). **Gate: the baseline (refactored to call
-`frozen_runner`) runs and `frozen_runner` reports a sane (loss, time)** on both backends.
+`validate(model)` computing CE from `model(inputs)->logits`, `finish(model)`) and the
+`train.py`-as-entrypoint contract (§2). Cleave `baseline.py` into the reference `train.py` +
+`frozen_runner`. Build the `run` iteration tool over `run_training_job`. **Gate: the baseline
+(refactored to call `frozen_runner`) runs and reports a sane (loss, time)** on both backends.
 Replace the stdout-trust path.
 
-**Phase 2 — `verify` (re-run) + stats.** Build `verify`: one spot-check re-run on clean,
-pinned-hardware under the runner; one-sided t-test over the agent's reported N + the re-run
-honesty gate → mean wall-time (§2, §6). **Gate: submitting the baseline's code passes `verify`
-and matches the Phase-0 reference time.** Reward = verified speedup. (Budget is *not* wired here
-— see Phase 5.)
+**Phase 2 — `verify` (re-run, host-side) + stats.** Build `verify` in the taskset's
+`finalize`/scoring (host-side → no nesting, §7): one fresh-box spot-check re-run via
+`run_training_job` that **nullifies-or-keeps** the agent's submitted artifact; one-sided t-test
+over the agent's reported N (§2, §6); score = the artifact's mean wall-time. **Gate: submitting
+the baseline's code passes `verify` and matches the Phase-0 reference time.** (Budget is *not*
+wired here — see Phase 5.)
 
 **Phase 3 — Track A polish + modular system prompt + cheap honesty checks.** Refactor
 `prompts.py` into swappable fragments + a composer (§9), including the rules-of-conduct fragment
@@ -634,12 +696,16 @@ produce real research wins in testing; we only confirm every piece works in isol
   the 10GB never touches your laptop. **Escape hatch:** if we end up iterating on the dataset
   *often*, that's the trigger to do the small `ModalRuntime` Volume fork. Rejected alternative:
   runtime HF download — ~10GB per run + forces network on (kills clean-room).
-- **Invocation & model contract (§2; finalize in Phase 1):** **DECIDED** — `train.py` is the
-  torchrun entrypoint and `import frozen_runner` (`get_train_loader`/`timer`/`validate`/`finish`),
-  not a runner that `runpy`s the script. **LEANING** — model forward = baseline's
-  `model(inputs, targets) -> summed CE` (lowest-friction, val targets stay frozen-side);
-  alternative `model(inputs) -> logits` with the runner owning the CE reduction is tighter and
-  makes non-causality more legible — pick in Phase 1.
+- **Invocation & model contract — DECIDED (§2):** `train.py` is the torchrun entrypoint and
+  `import frozen_runner` (`get_train_loader`/`timer`/`validate`/`finish`). Model forward =
+  **`model(inputs) -> logits`**; `frozen_runner` owns the val CE so the agent never touches
+  validation/targets (more legible non-causality). (`(inputs,targets)->loss` split possible later.)
+- **Execution placement & SSOT — DECIDED (§7):** one `run_training_job` (fresh box) is the SSOT
+  used by `verify`, dev-`run`, and baseline; the inner `frozen_runner` contract is invariant.
+  **Authoritative `verify` runs host-side in `finalize`/scoring → no nesting.** Dev iteration =
+  subprocess host spawns boxes; **training iteration = one warm rollout GPU box (no nesting, no
+  creds-in-sandbox)** — accepts idle-GPU + harmless state-leak (the host-side fresh-box gate
+  catches any leak exploit). Nested on-demand spawn is the noted alternative if idle cost bites.
 - **Hardware — DECIDED:** start **1×H100** (baseline ≈1 hr); 8×H100 is a later phase (≈10 min).
   `target_loss`/`baseline_time` are placeholders set from the Phase-0 e2e run; the baseline's
   8-GPU assumptions must be made to work at `world_size=1`. `n_steps` is a config hyperparam.
