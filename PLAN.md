@@ -337,29 +337,71 @@ submission rigor are independent of the backend, and (for now) of any budget (§
 
 ## 9. System prompt — modular composition
 
-The agent's system prompt is large and load-bearing, and it **must be built from swappable
-modular fragments**, not a single monolithic string. Different tracks/configs/experiments
-need different combinations, and we want to A/B individual pieces cleanly.
+The prompt is the agent's entire understanding of the task — get it wrong and nothing
+downstream matters. It must be **built from swappable, config-parameterized fragments**, and it
+must hit the right altitude: complete enough to act confidently, not so dense it confuses.
 
-**Fragments (each an independent, named block):**
-- **Role / framing** — "you are an autonomous ML-training researcher…"
-- **Environment facts** — hardware, data, tokenizer, val target, time limit.
-- **Rules / protocol** — the agent writes its own `train.py`; it must leave the trained model
-  where the frozen wrapper can `validate()` it, and submission means `verify` re-runs the code
-  (§2). **Track-dependent**: Track A is open; Track B adds "don't touch optimizer/init/base LR —
-  architecture only" + the LR-sweep/AUC objective.
-- **Tools** — `bash`, `edit`, `run` (iteration), `verify` (re-runs to score).
-- **Submission protocol** — report N runs → `verify` spot-checks with one re-run on pinned
-  hardware → loss test + mean wall-time (§6).
-- **Budget** — only once budget exists (§11): metric, how to check remaining, that running
-  out **instantly terminates the session**.
-- **Strategy hints** — optional, swappable, *toggleable*. Whether to include hand-holding
-  hints is itself an experimental knob (measures unaided research ability vs guided).
-- **Working style** — autonomy, scratchpad/notes discipline, hypothesis tracking.
+### Design principles (apply to every fragment)
 
-**Design:** keep these as named pieces in `prompts.py` with a small composer that assembles
-the prompt from `(track, config, flags)`. Today `prompts.py` is a monolithic `SYSTEM_PROMPT`
-+ `TASK_PROMPT` with `.format()` — refactor into fragments + a builder (Phase 3).
+1. **Single source of truth — no drift.** Every concrete value the prompt states (target loss,
+   research-time budget, hardware spec, tokenizer/vocab, tool names + signatures, validity
+   thresholds like N and the p-value) is **injected from the same config that drives the actual
+   env**. Never hardcode a number that could fall out of sync — a prompt that lies about the env
+   is worse than no prompt. The composer reads config; the prompt renders from it.
+2. **Contract, not internals.** Tell the agent the **rules it must follow and the score it will
+   get** — not how verification is implemented. It needs "submit code → we re-run it on clean
+   pinned hardware → it must reproduce, and mean loss must clear target with p<0.05." It does
+   **not** need the re-run/clean-room mechanics (nothing it can act on; just noise).
+3. **Right altitude.** Each fragment earns its place. Not too simple (under-specified → the agent
+   guesses the rules), not a wall of caveats (over-specified → confusion). When in doubt, state
+   the *rule* and one *why*, then stop.
+4. **Track/flag-parameterized.** Track A vs B swap only the constraints + objective fragments;
+   strategy-hints toggle; everything else is shared.
+5. **Lenient where we said lenient.** Explicitly tell the agent it may log / print / structure
+   its script however it likes — we don't parse or punish output (§2). Removes a whole class of
+   "am I allowed to…" hesitation.
+
+### Skeleton (each = an independent named fragment)
+
+- **A. Role & spirit** — autonomous ML-training researcher; full autonomy (don't ask
+  permission); systematic, hypothesis-driven. *Avoid:* personality fluff.
+- **B. Objective (what's scored)** — minimize the **script wall-time** (§5) of runs that reach
+  `val_loss ≤ TARGET`; score = mean wall-time over N qualifying runs. State the single number it
+  optimizes and that lower is better. *Avoid:* conflating with the agent's own iteration time.
+- **C. The benchmark** — model size, data (FineWeb + SentencePiece vocab), hardware (1 sandbox,
+  8×H100, torchrun), the val set, the baseline script + its reference time. All from config.
+- **D. The contract** *(track-dependent)* — what the agent authors vs what the frozen wrapper
+  owns (§2): it writes `train.py` freely but must leave the model where the wrapper can
+  `validate()` it. **Track A:** open. **Track B:** architecture only — import the frozen
+  optimizer/init/base-LR, don't redefine them (the LR multiplier is wrapper-injected); + the
+  LR-sweep/AUC objective.
+- **E. Research-time budget & the clock** — it has a **finite research-time budget**, and
+  (because runs are sequential, §7) **GPU-time = research wall-clock**: every `run`/`verify`
+  spends from one clock. Exhaustion **instantly ends the session** (told plainly). It can check
+  **remaining budget** (surfaced on every tool result and/or a `status` tool). Frame as
+  intuitive time ("you have ~T left"), not abstract units.
+- **F. Tools** — `bash`, `edit` (harness), `run` (GPU iteration; returns logs; **untrusted**,
+  costs budget), `verify` (re-runs to score / pre-check a submission; costs budget), `status`
+  (budget/clock). Each: one-line purpose + that runs cost budget. Names/signatures from config.
+- **G. Submission & validity** — *the* fragment to get unambiguous. How to submit; what a
+  **valid** submission is (≥ N runs reported; mean loss < target at p<0.05; the spot-check re-run
+  must reproduce & agree; Track B: static check passes + sampled LR points agree); what gets
+  **rejected** (no time credit); and exactly what score it earns. State the acceptance logic as
+  rules, not implementation.
+- **H. Workflow** — the loop: hypothesis → `run` → read the log → update → iterate; spend budget
+  deliberately; keep a notes file. *Avoid:* prescribing the research itself (that's the task).
+- **I. Strategy hints** *(optional, toggleable)* — domain pointers (optimizer/LR/arch ideas).
+  Whether to include them is an **experimental knob** (unaided vs guided research ability).
+- **J. Workspace mechanics** — where to write `train.py`, where run logs land, the scratchpad —
+  the concrete file/inspection conventions.
+
+### Composer
+
+Named fragments in `prompts.py` + a small builder that assembles from `(track, config, flags)`
+and **interpolates every concrete value from config** (principle 1). Today `prompts.py` is a
+monolithic `SYSTEM_PROMPT` + `TASK_PROMPT` with `.format()` — refactor into fragments + builder
+(Phase 3). A drift test (assert every number in the rendered prompt traces to a config field)
+is worth having.
 
 ---
 
@@ -406,13 +448,15 @@ Not needed for the env to function; add once the metric is decided.
 
 ## 11. Open questions / [DECISION]s to revisit
 
-- **Budget — UNDECIDED, deferred (Phase 5):** *not* settled, and not needed yet. Candidate
-  metrics: GPU-hours (leading — most principled), $ cost, or unbudgeted/"free". **GPU-hours** =
-  sum over `run` calls of (wall-time × GPU count); **exhaustion instantly terminates the
-  session** (the agent is told this). Note: the agent runs **sequentially** (one tool call at a
-  time, §7), so there's no "parallelize to spend budget faster" dynamic — earlier drafts wrongly
-  assumed concurrent sandboxes; the framework doesn't fan out. Whatever we pick meters *all*
-  `run` calls, not just submissions. Today's `max_submissions` count is a placeholder.
+- **Budget — UNDECIDED, deferred (Phase 5); but the metric clarified.** Because runs are
+  **sequential** (§7), **GPU-hours = rollout wall-clock = total research time** — the three
+  collapse into one quantity. So budget is cleanest framed as a single **research-time clock**
+  ("you have ~T left"): intuitive to the agent, and the literal truth. It meters *all* `run`/
+  `verify` calls (not just submissions); **exhaustion instantly ends the session**. ($-cost is a
+  linear rescale of the same thing; "unbudgeted" stays an option.) Earlier drafts wrongly
+  assumed concurrent sandboxes to "spend faster" — there's no fan-out. Today's `max_submissions`
+  count is a placeholder. Still deferred (not needed for the env to function), but the prompt's
+  budget fragment (§9-E) should speak in this research-time framing.
 - **Verification = re-run — DECIDED (§2):** never trust agent-emitted numbers; `verify` re-runs
   the submitted code on clean pinned hardware and measures loss+time itself. Stores only code
   (no checkpoints) — resolves the transient-machine storage problem (both modal/prime sandboxes
