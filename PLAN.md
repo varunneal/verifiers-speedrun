@@ -272,24 +272,39 @@ Note: `modal`/`prime` provision a **fresh sandbox per run** and tear it down aft
 room per run (which is exactly what re-run verification, §2, needs). Nothing is kept
 provisioned and nothing is persisted but the code.
 
-### [DECISION] GPU behind a per-run tool; `run` for iteration, `verify` re-runs
+### Execution model: 1 sandbox = 1 job; GPU on-demand inside the tool; sequential
 
-Don't run the harness *inside* a GPU runtime (it would hold an H100 idle while the agent reads
-logs / thinks / edits). Instead the harness runs cheap, and the tools spin up a GPU `Runtime`
-per run. The backend (modal/prime) is one config knob.
+The v1 framework auto-provisions exactly **one runtime for the harness** plus **one per toolset**
+(for isolation — different image/resources), each held for the whole rollout. **There is no
+automatic fan-out** — a rollout cannot natively shard work across multiple machines. Two
+consequences:
 
-- **`run(script, run_id)`** — the agent's iteration tool. Spins up a GPU sandbox, runs the
-  agent's `train.py` under the frozen wrapper, returns the output/logs to the agent, tears down.
-  These results are the agent's own guidance — **not trusted** for scoring.
-- **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code **once** (Track
-  A) / **~3 sampled LR points** (Track B) in a **clean, pinned-hardware** sandbox under the
-  frozen wrapper; measures loss + time itself and spot-checks them against the agent's reported
-  N (§6); returns pass/fail + score (mean wall-time). Called by the agent to confirm a
-  submission, and re-run authoritatively at finalize.
+- **The core training job is one sandbox, multi-GPU.** An 8×H100 run is a *single* sandbox with
+  `gpu="H100:8"` and torchrun sharding across its 8 GPUs — not fan-out. Fully supported; this is
+  the modded-nanoGPT model.
+- **The agent iterates sequentially.** The harness drives one tool call at a time, so the agent
+  runs experiments one after another. Parallel sweeps are *not* free — they'd need a deliberate
+  *batch* tool (`run([...])` that `asyncio.gather`s internally). Deferred; default sequential.
 
-So "submission" = *name the code and let `verify` re-run it* — correctness is re-execution, not
-trusting anything from the iteration runs. Experimentation freedom and submission rigor are
-independent of the backend, and (for now) of any budget (§11).
+### [DECISION] Cheap harness runtime; GPU provisioned on-demand inside the tool
+
+Put the **toolset in a cheap (host/subprocess) runtime**, and have the tool *method* call
+`make_runtime(ModalConfig(gpu="H100:8"))` → `start` → `run` → `stop` **per job**. This way the
+GPU box is up **only during an actual training run**, not held idle while the agent thinks — and
+modal/prime stays a one-line config swap (`make_runtime` by config). (Do *not* declare the
+toolset's own `RuntimeConfig` as the GPU box — the framework would hold it the entire rollout.)
+This is the same shape as today's `modal_app.py` dispatch, but via the `Runtime` abstraction
+(so prime works too) instead of a bespoke `modal.Function`.
+
+- **`run(script, run_id)`** — the agent's iteration tool. On-demand GPU sandbox, runs the agent's
+  `train.py` under the frozen wrapper, returns output/logs, tears down. **Not trusted** for scoring.
+- **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code **once** (Track A)
+  / **~3 sampled LR points** (Track B), each in its own on-demand **clean, pinned-hardware**
+  sandbox under the frozen wrapper; measures loss + time and spot-checks them against the agent's
+  reported N (§6); returns pass/fail + score (mean wall-time). Re-run authoritatively at finalize.
+
+So "submission" = *name the code and let `verify` re-run it*. Experimentation freedom and
+submission rigor are independent of the backend, and (for now) of any budget (§11).
 
 ---
 
@@ -380,8 +395,8 @@ tamper backstop; LR-multiplier sweep driver in the frozen wrapper; AUC scoring; 
 prompt fragments + config flag. Decide cooldown-fraction exposure here.
 
 **Phase 5 — Budget / metering (deferred; design undecided).** Pick the budget metric
-(GPU-hours leading candidate — see §11), meter usage across *all* `run` calls (and concurrent
-sandboxes), expose remaining budget to the agent, and make exhaustion the terminal `@stop`.
+(GPU-hours leading candidate — see §11), meter usage across *all* `run` calls (sequential, §7),
+expose remaining budget to the agent, and make exhaustion the terminal `@stop`.
 Not needed for the env to function; add once the metric is decided.
 
 **Phase 6 — later / nice-to-have.** Internet access for the agent (paper reading); the
@@ -392,13 +407,12 @@ Not needed for the env to function; add once the metric is decided.
 ## 11. Open questions / [DECISION]s to revisit
 
 - **Budget — UNDECIDED, deferred (Phase 5):** *not* settled, and not needed yet. Candidate
-  metrics: GPU-hours (leading — most principled), $ cost, or unbudgeted/"free". **GPU-hours**
-  is appealing because it meters real compute regardless of how the agent parallelizes — the
-  agent could run **multiple modal/prime sandboxes simultaneously** and all of it counts
-  against one pool; **exhaustion instantly terminates the session** (the agent is told this).
-  Whatever we pick, it meters *all* `run` calls, not just verified submissions — so it's
-  decoupled from the run/verify split (§7). Today's `max_submissions` count is a placeholder,
-  not the design.
+  metrics: GPU-hours (leading — most principled), $ cost, or unbudgeted/"free". **GPU-hours** =
+  sum over `run` calls of (wall-time × GPU count); **exhaustion instantly terminates the
+  session** (the agent is told this). Note: the agent runs **sequentially** (one tool call at a
+  time, §7), so there's no "parallelize to spend budget faster" dynamic — earlier drafts wrongly
+  assumed concurrent sandboxes; the framework doesn't fan out. Whatever we pick meters *all*
+  `run` calls, not just submissions. Today's `max_submissions` count is a placeholder.
 - **Verification = re-run — DECIDED (§2):** never trust agent-emitted numbers; `verify` re-runs
   the submitted code on clean pinned hardware and measures loss+time itself. Stores only code
   (no checkpoints) — resolves the transient-machine storage problem (both modal/prime sandboxes
