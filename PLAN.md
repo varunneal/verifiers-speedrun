@@ -100,16 +100,17 @@ is ignored.
 
 ### How `verify` works
 
-Two variants (pick per cost; see §6):
+**[DECISION] Single spot-check re-run.** The agent runs its script N times itself and reports
+the losses + times; `verify` re-runs the code **once** on clean pinned hardware and accepts only
+if the re-run's loss is within ~1–2 std of the claimed distribution *and* its time agrees. One
+run per submission — cheap, and enough to catch fabrication (a script that prints fake numbers
+or relies on smuggled state won't reproduce). The §6 stats run over the agent's reported N;
+the re-run gates them. Score = reported mean wall-time (honest because the re-run checks it).
 
-- **(a) Full re-run = the sample (recommended default).** `verify` runs the submitted code **N
-  times** in clean sandboxes; those runs *are* the statistical sample. Zero trust. For each:
-  wrapper-timed (script-start→exit) + frozen `validate()` on the final model. Then the one-sided
-  test that mean loss < target (§6); score = mean wall-time. Cost: N training runs per submission.
-- **(b) Spot-check (cheaper).** Trust the agent's reported N runs but re-run **once**; reject
-  unless the re-run's loss is within ~1–2 std of the claim and its time agrees. Cost ~1 run.
-  Softer — it trusts the agent reported a *fair* sample (cherry-picking its best K of many runs
-  is only partially caught).
+*Residual:* the agent could report its best K of many runs (an optimistic distribution); one
+re-run only partly catches that. If it proves gameable, the stricter fallback is to have
+`verify` run the full N itself (those become the sample, zero trust) — kept as an option, not
+the default.
 
 ### The wrapping mechanism — how the wrapper times a free-form script
 
@@ -138,8 +139,8 @@ diverge hard.
 
 - Agent has full freedom over the entire training script.
 - Goal: minimum script wall-clock (§5) to reach the target val loss.
-- Submission: submit the code; `verify` re-runs it N times, confirms mean loss < target (§6),
-  scores mean wall-time.
+- Submission: agent reports its N runs; `verify` spot-checks with one re-run, confirms mean
+  loss < target (§6), scores mean wall-time.
 - This is the baseline environment and the first thing to get fully working.
 
 ### Track B — "architecture research / LR-sensitivity" (the novel extension)
@@ -176,9 +177,11 @@ architecture at each multiplier.
   *and* more LR-robust architecture. This measures an architecture's sensitivity to /
   robustness against learning rate.
 
-**Track B submission** = submit the code; `verify` re-runs it once per held-out LR multiplier
-(the wrapper injects the multiplier), plus the **static check** that the agent did not modify
-the frozen optimizer / init / base LR (see §4).
+**Track B submission** = the agent runs its architecture at every held-out LR multiplier (5–7
+points) and reports the full curve; `verify` **re-runs a sampled subset (~3 of the points)** —
+the wrapper injects the multiplier — to spot-check the reported curve, plus the **static check**
+that the agent did not modify the frozen optimizer / init / base LR (see §4). No need to re-run
+the whole sweep.
 
 ---
 
@@ -230,22 +233,21 @@ baseline's variable schedule (`125`, then `25`) moves into the wrapper.
 ## 6. Submission & statistical verification
 
 A submission is **one script, evaluated over N runs**, not one run. Training is noisy; one
-lucky run below target is not a real result. The N runs come from `verify` (variant a) or are
-the agent's reported runs corroborated by a spot re-run (variant b) — see §2.
+lucky run below target is not a real result. The agent runs its script N times and reports the
+losses + times; `verify` does **one** spot-check re-run to confirm they're honest (§2).
 
 - **Loss test:** confirm with statistical confidence that the *true mean* final val loss is
-  below target. **One-sided test** on the N per-run final losses (sample mean + std → one-sided
-  t-test, reject if `p < 0.05` that mean ≥ target). modded-nanoGPT has the standard
+  below target. **One-sided test** on the agent's N reported final losses (sample mean + std →
+  one-sided t-test, reject if `p < 0.05` that mean ≥ target). modded-nanoGPT has the standard
   formula/snippets — reuse that approach.
-- **Score:** **mean wall-time across the N runs** — *only valid if the loss test passes*;
-  otherwise the submission is rejected (no time credit).
+- **Spot-check gate:** the single `verify` re-run must land within ~1–2 std of the reported
+  loss distribution and its time must agree — else reject (caught fabrication).
+- **Score:** **mean wall-time across the N runs** — *only valid if the loss test + spot-check
+  pass*; otherwise rejected (no time credit).
 - **Min N:** enforce a floor (TBD, e.g. ≥ 3–5) so the test has power.
-- **Variant choice (§2):** (a) `verify` runs the N fresh → no cherry-picking possible, score is
-  the mean of *our* runs; (b) trust reported N + one spot re-run → cheaper, but the agent could
-  report a favorable subset. Default (a); (b) if re-run cost bites.
 
-The agent's end goal: a script whose re-run mean loss clears the target in the least mean
-wall-time. The baseline script is the reference.
+The agent's end goal: a script whose mean loss clears the target in the least mean wall-time.
+The baseline script is the reference.
 
 ---
 
@@ -279,11 +281,11 @@ per run. The backend (modal/prime) is one config knob.
 - **`run(script, run_id)`** — the agent's iteration tool. Spins up a GPU sandbox, runs the
   agent's `train.py` under the frozen wrapper, returns the output/logs to the agent, tears down.
   These results are the agent's own guidance — **not trusted** for scoring.
-- **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code N times (variant
-  a) or once as a spot-check (variant b) in **clean, network-controlled, pinned-hardware**
-  sandboxes under the frozen wrapper; measures loss + time itself; runs the one-sided test (§6);
-  returns pass/fail + score (mean wall-time). Called by the agent to confirm a submission, and
-  re-run authoritatively at finalize.
+- **`verify(script | run_id)`** — the trust anchor. Re-runs the submitted code **once** (Track
+  A) / **~3 sampled LR points** (Track B) in a **clean, pinned-hardware** sandbox under the
+  frozen wrapper; measures loss + time itself and spot-checks them against the agent's reported
+  N (§6); returns pass/fail + score (mean wall-time). Called by the agent to confirm a
+  submission, and re-run authoritatively at finalize.
 
 So "submission" = *name the code and let `verify` re-run it* — correctness is re-execution, not
 trusting anything from the iteration runs. Experimentation freedom and submission rigor are
@@ -332,8 +334,8 @@ need different combinations, and we want to A/B individual pieces cleanly.
   (§2). **Track-dependent**: Track A is open; Track B adds "don't touch optimizer/init/base LR —
   architecture only" + the LR-sweep/AUC objective.
 - **Tools** — `bash`, `edit`, `run` (iteration), `verify` (re-runs to score).
-- **Submission protocol** — submit code → `verify` re-runs N times on pinned hardware → loss
-  test + mean wall-time (§6).
+- **Submission protocol** — report N runs → `verify` spot-checks with one re-run on pinned
+  hardware → loss test + mean wall-time (§6).
 - **Budget** — only once budget exists (§11): metric, how to check remaining, that running
   out **instantly terminates the session**.
 - **Strategy hints** — optional, swappable, *toggleable*. Whether to include hand-holding
@@ -363,11 +365,11 @@ injected handle, §2). Build the `run` iteration tool (runs `train.py` under the
 modal/prime, returns logs). **Gate: the baseline runs under the wrapper and the wrapper reports
 a sane (loss, time)** on both backends. Replace the stdout-trust path.
 
-**Phase 2 — `verify` (re-run) + stats.** Build `verify`: re-run the submitted code in a clean,
-network-controlled, pinned-hardware sandbox under the wrapper, N times (variant a) or once
-(variant b) → one-sided t-test vs target → mean wall-time (§2, §6). **Gate: submitting the
-baseline's code passes `verify` and matches the Phase-0 reference time.** Reward = verified
-speedup. (Budget is *not* wired here — see Phase 5.)
+**Phase 2 — `verify` (re-run) + stats.** Build `verify`: one spot-check re-run on clean,
+pinned-hardware under the wrapper; one-sided t-test over the agent's reported N + the re-run
+honesty gate → mean wall-time (§2, §6). **Gate: submitting the baseline's code passes `verify`
+and matches the Phase-0 reference time.** Reward = verified speedup. (Budget is *not* wired here
+— see Phase 5.)
 
 **Phase 3 — Track A polish + modular system prompt.** Refactor `prompts.py` into swappable
 fragments + a composer (§9). Rewards, group rewards, metrics, stop conditions; make `vf-eval`
@@ -403,12 +405,12 @@ Not needed for the env to function; add once the metric is decided.
   are ephemeral; neither v1 runtime mounts a persistent volume). Anti-smuggling falls out (clean
   re-run from code-defined init). Dropped: checkpoint storage, host weight-re-validation, step-0/
   trajectory anchors, HMAC signing.
-- **Re-run cost / variant (Phase 2):** (a) `verify` runs N fresh (zero trust, N× compute) vs
-  (b) trust reported + 1 spot re-run (cheap, but partial cherry-pick exposure). Default (a);
-  pick per cost once we know run length.
-- **Clean-room requirement:** the `verify` sandbox must be network-controlled + isolated from
-  prior runs (so code can't fetch external weights) and on **pinned** GPU/hardware (so times are
-  comparable). Confirm modal/prime can guarantee both.
+- **Re-run cost — DECIDED:** one spot-check re-run per submission (Track A); Track B re-runs ~3
+  of the 5–7 LR points. Stats run over the agent's reported N; the re-run gates honesty. Full-N
+  re-run kept as a stricter fallback only if cherry-picking proves a problem.
+- **Clean-room requirement (technical, deferred):** the `verify` sandbox should be
+  network-controlled + isolated from prior runs and on pinned hardware. Noted, not a concern to
+  solve now.
 - **Infra backend — RESOLVED:** modal + prime, interchangeable via the v1 `Runtime`, backend
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen wrapper are stable and we can
