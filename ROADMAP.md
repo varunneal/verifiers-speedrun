@@ -62,28 +62,39 @@ P0.b + P0.c run in parallel (worktrees) while we do P0.a. P0.d/e gate once all l
 
 ## Decision points, in surfacing order
 
-1. **P0.a** — registry/auth + how many shards to bake *(now)*
-2. **P2.b/c** — verify in finalize-vs-reward; N self-runs vs verify-all-N
-3. **P4** — cooldown-fraction exposure + LR-multiplier grid
-4. **P5** — budget metric
+1. ~~P0.a — registry/auth + shards~~ ✓ (GHCR, all 50 shards)
+2. **Image deps — OPEN (now):** bake `numpy` + `build-essential`/`python3-dev` into the image (one rebuild) vs. the per-run `setup_cmd` bridge. `torch.compile` needs the C toolchain; agents likely want numpy. See P1.e notes.
+3. **Reference GPU — OPEN (now):** H100 (sandbox-scarce) vs A100 (more available). Affects the reference `baseline_time`; real timed runs MUST pin one type (not `any`).
+4. **P2.b/c** — verify in finalize-vs-reward; N self-runs vs verify-all-N
+5. **P4** — cooldown-fraction exposure + LR-multiplier grid
+6. **P5** — budget metric
 
 ## Status
 
-- [x] P0.a — training image on GHCR (public, all 50 shards, torch 2.12.1). **Canonical tag: `sp4096-v1a`.**
-      - single-stage Dockerfile (multi-stage `COPY` overflowed colima disk); pushed as `sp4096-v1`
-      - **gotcha:** colima's containerd image store emits a MIXED media-type manifest (OCI manifest + 1 Docker-typed layer); Modal's `umoci` rejects it. Fixed by relabeling that layer OCI via a direct GHCR manifest `PUT` → **`sp4096-v1a`** (uniform all-OCI, ~1s, no rebuild). Modal-verified (builds+boots+torch imports).
-      - [x] durable fix: `docker/normalize_manifest.py` (metadata-only relabel, idempotent, self-verifying) wired into `build_and_push.sh` after push → future rebuilds auto-normalize to uniform-OCI
-      - `sp4096-v1` was relabeled in place during testing (now also uniform-OCI)
-- [x] P0.b — SSOT `run_training_job` — `nanogpt_speedrun/training.py` + test (7 passed)
-- [x] P0.c — baseline `world_size=1` — 2 minimal edits, trajectory preserved
-- [x] **P0.d — GPU-dispatch gate PASSED** (`scripts/p0d_verify_on_modal.py`, `GPU=any`): on real GPU, all 50+1 shards integrity-pass, torch 2.12.1+cu130, `cuda.is_available()=True`, torchrun present. Validates image + `make_runtime` + GPU path end-to-end.
-      - **finding:** `gpu="H100"` sandboxes wouldn't schedule (H100 *sandbox* scarcity — queued forever, 0 containers); `gpu="any"` scheduled in seconds. Functions ≠ Sandboxes for GPU capacity. For P0.e/real runs we want to pin H100 (retry when capacity frees, or accept `any`/A100 — a hardware decision).
-- [ ] P0.e — task-difficulty calibration (needs a full baseline run on pinned hardware)
-- [x] P1.c — SSOT ships trusted `frozen_runner.py` + reads `result.json` (18 SSOT tests); `train.py` now flat-imports frozen_runner. **Full suite: 59 tests.**
+**Committed:** `60ef793` on branch **`phase0-foundation`** (not pushed) · **59 tests green**
 
-**Parallel work (pure code, no GPU/image dependency):**
-- [x] P1.a+P1.b — `frozen_runner.py` + `train.py` (21 tests); timer=import→finish bracket, val CE identical to baseline, `result.json` emission
-  - ⚠ P1.c must reconcile: `train.py` uses `from nanogpt_speedrun import frozen_runner`; PLAN §2 wants flat `import frozen_runner` (SSOT ships `frozen_runner.py` alongside `train.py` in the box workdir)
-  - `finish()` called on all ranks (validate does a collective all_reduce); official time now includes periodic validation (§5) → reference baseline_time larger than baseline's old self-report
-- [x] P2.a — stats module — `nanogpt_speedrun/stats.py` + test (20 passed); t-CDF via incomplete-beta (torch's StudentT.cdf unimplemented in 2.12.1)
-- **Full suite: 48 tests passing** (SSOT 7 + stats 20 + frozen_runner 21)
+### Done + committed
+- [x] **P0.a** — training image on GHCR (public, 50 shards, torch 2.12.1). Canonical tag **`sp4096-v1a`** (uniform-OCI).
+      - colima's containerd store emits a MIXED-media-type manifest → Modal `umoci` rejects it. Durable fix: `docker/normalize_manifest.py` auto-relabels after push (wired into `build_and_push.sh`). Single-stage Dockerfile (multi-stage `COPY` overflowed colima disk).
+- [x] **P0.b** — SSOT `run_training_job` (`nanogpt_speedrun/training.py`). Now also takes `setup_cmd=` (pre-torchrun box setup, outside the timer — see P1.e).
+- [x] **P0.c** — baseline `world_size=1` (trajectory preserved).
+- [x] **P0.d** — GPU-dispatch gate PASSED on real GPU: image pull + `make_runtime` + shard integrity + torch+CUDA + torchrun, end-to-end.
+- [x] **P1.a+b** — `frozen_runner.py` + `train.py` (timer=import→finish bracket, val CE identical to baseline, `result.json` emission). `finish()` runs on all ranks; official time includes periodic validation (§5).
+- [x] **P1.c** — SSOT ships trusted `frozen_runner`, reads `result.json`; `train.py` flat-imports it.
+- [x] **P2.a** — stats module (one-sided t-test + spot-check gate; t-CDF via incomplete-beta since torch's StudentT.cdf is unimplemented in 2.12.1).
+
+### P1.e — IN PROGRESS (first real GPU runs of the baseline)
+The GPU path had never actually run. Three real bugs surfaced + fixed via `gpu=any` smokes:
+1. **numpy-free loader** — the torch-only image has no numpy; `load_data_shard` now uses `readinto(bytearray)` + `torch.frombuffer` (identical tokens).
+2. **C toolchain missing** — `torch.compile`/Triton needs a C compiler the slim image lacks. Bridged via `run_training_job(setup_cmd=...)` → `apt-get install build-essential python3-dev` BEFORE torchrun (outside the timer). **Temporary — durable fix = decision #2 (bake into image).**
+3. **precision bug** — baseline cast only `embed` to bf16, leaving fp32 Linears → bf16×fp32 matmul crash. Fixed: cast Embedding + all Linear to bf16 (matches `optimizer_factory` + modded-nanoGPT; no autocast).
+- ✅ **Milestone: the model runs on GPU** — `step:0/250 val_loss:8.48162` (correct random-init loss ≈ ln 4096). Forward + compile + data + `validate` all work.
+- ⛔ **Still unvalidated: the training loop** (backward + Muon/AdamW step). The only smoke to reach it OOM'd on the 22 GB card `gpu=any` gave — the baseline needs ≥40 GB VRAM (H100 80 GB / A100 40 GB). Not a bug; hardware. **Next: one smoke on an adequate-memory GPU to validate the loop → then the full run = P0.e.**
+
+### Not started
+- [ ] **P0.e** — calibration (needs the loop validated on the pinned GPU; sets provisional `target_loss`/`baseline_time`).
+- [ ] **P1.d** `run` tool · **P1.f** delete old `modal_app.py`/toolset (hold until P1.e green) · **P2.b/c/d** verify+reward+submission (coupled taskset cluster) · **P3+**.
+
+### Ops notes
+- **H100 sandbox scarcity:** H100 *sandboxes* were unschedulable for hours (queued, 0 containers, no bill) while `gpu=any` scheduled instantly (but gives small ~22 GB cards). Modal queues a GPU sandbox **indefinitely and free while pending** → an overnight run can wait for capacity: long client timeout (`RUN_TIMEOUT`) + `caffeinate -dimsu` (Option X). Functions ≠ Sandboxes for GPU pools.
+- **Overnight/one-off runner:** `scripts/run_baseline_h100.py` (env: `GPU` / `TRAIN_STEPS` / `RUN_TIMEOUT` / `TAG` / `SETUP_CMD`). `scripts/p0d_verify_on_modal.py` is the image gate (`GPU`, `PROVISION_TIMEOUT`).
