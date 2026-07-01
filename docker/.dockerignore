@@ -1,0 +1,27 @@
+# Keep the build context small.
+#
+# `docker build -f docker/Dockerfile .` uses the REPO ROOT as the build context, which
+# contains ~19GB of .cache plus .venv/.git. With the default snapshot_download path the
+# Dockerfile COPYs nothing large from the context, so everything below is excluded and the
+# context stays tiny (just the Dockerfile + verify_image.py get read).
+#
+# NOTE: Docker reads the ignore file from the CONTEXT ROOT, not from docker/. build_and_push.sh
+# stages this file at the repo root for the build so it is actually honored (and restores after).
+#
+# If you switch to the COPY-shards ALTERNATIVE in the Dockerfile, comment out the ".cache"
+# line below so the local shards under .cache/download_shards/... are visible to COPY.
+
+.git
+.venv
+.cache
+runs
+data
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+dist
+build
+*.egg-info
+uv.lock
+.DS_Store

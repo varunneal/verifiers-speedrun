@@ -22,6 +22,9 @@ dist.init_process_group(backend="nccl", device_id=device)
 world_size = dist.get_world_size()
 rank = dist.get_rank()
 is_main = rank == 0
+# world_size must divide 8: local_batch_size = BATCH_SIZE // world_size must be a whole
+# number of MBS-token microbatches per rank (8/world_size microbatches: 8 at ws=1, 1 at ws=8).
+# This is a real invariant, not an 8-GPU assumption — it holds and stays meaningful at ws=1.
 assert 8 % world_size == 0
 
 
@@ -146,10 +149,13 @@ class Block(nn.Module):
 class GPT(nn.Module):
     def __init__(self, vocab_size: int, num_layers: int, model_dim: int):
         super().__init__()
-        self.embed = nn.Embedding(vocab_size, model_dim).bfloat16()
+        self.embed = nn.Embedding(vocab_size, model_dim)
         self.blocks = nn.ModuleList([Block(model_dim) for _ in range(num_layers)])
         self.out_norm = RMSNorm(model_dim)
         self.lm_head = nn.Linear(model_dim, vocab_size, bias=True)
+        for m in self.modules():
+            if isinstance(m, (nn.Embedding, nn.Linear)):
+                m.bfloat16()
 
     def forward(self, inputs: Tensor, targets: Tensor):
         x = self.out_norm(self.embed(inputs))
@@ -208,7 +214,11 @@ class Muon(torch.optim.Optimizer):
                     update = muon_update(p.grad, state["momentum"], mu=group["mu"])
                     p.mul_(1 - group["lr"] * group["weight_decay"])
                     p.add_(update, alpha=-group["lr"])
-                dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
+                if world_size > 1:
+                    # At world_size==1 each rank already owns and updates every param, so this
+                    # all_gather degenerates to a self-copy (output list == input tensor) — a
+                    # provable value no-op. Skip it; parameters are byte-identical either way.
+                    dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
 
 
 # ─── Training ─────────────────────────────────────────────────────────────────
