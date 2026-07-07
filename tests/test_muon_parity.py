@@ -1,4 +1,4 @@
-"""Regression guard for the batched-Muon bit-exactness invariant (train.py / baseline.py).
+"""Regression guard for the batched-Muon bit-exactness invariant (frozen_optimizer.py / baseline.py).
 
 `muon_step_stacked` stacks same-shape params into ONE compiled bmm instead of ~72 per-param
 Newton-Schulz calls (the throughput optimization). Its correctness rests on a claim that the
@@ -7,9 +7,11 @@ grad+momentum, so batching order can't change it. That claim was previously veri
 this test captures it in the suite so a regression (e.g. the transpose-back bug the docstring warns
 about) is caught on CPU, cheaply, before any GPU run leans on it.
 
-`train.py` / `baseline.py` run CUDA at import (torchrun entrypoints), so we can't import them on
-CPU. Instead we extract the actual `muon_step_stacked` source via AST (dropping @torch.compile for
-eager CPU execution) and compare it to an INDEPENDENT per-param reference implemented here.
+The Track B frozen definition now lives in `frozen_optimizer.py` (the reference `train.py` imports
+it); `baseline.py` keeps its own inline copy, so comparing the two also guards against drift.
+`frozen_optimizer.py` is CPU-importable, but `baseline.py` runs CUDA at import — so we uniformly
+extract the actual `muon_step_stacked` source via AST (dropping @torch.compile for eager CPU
+execution) and compare each to an INDEPENDENT per-param reference implemented here.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import pytest
 import torch
 
 _PKG = Path(__file__).resolve().parent.parent / "nanogpt_speedrun"
-_SOURCES = {"train.py": _PKG / "train.py", "baseline.py": _PKG / "baseline.py"}
+_SOURCES = {"frozen_optimizer.py": _PKG / "frozen_optimizer.py", "baseline.py": _PKG / "baseline.py"}
 
 
 def _load_function(path: Path, name: str):
@@ -122,14 +124,15 @@ def test_batching_is_order_independent(fname, r, c):
         assert _max_abs_diff(moms_all[i], moms_i[0]) == 0.0, f"{fname} ({r},{c}) slice {i}: momentum batch-dependent"
 
 
-def test_train_and_baseline_muon_agree():
-    """The duplicated muon_step_stacked in train.py and baseline.py produce identical results."""
-    f_train = _load_function(_SOURCES["train.py"], "muon_step_stacked")
+def test_frozen_optimizer_and_baseline_muon_agree():
+    """The frozen muon_step_stacked (frozen_optimizer.py, used by the reference train.py) and
+    baseline.py's inline copy produce identical results — guards the two copies against drift."""
+    f_frozen = _load_function(_SOURCES["frozen_optimizer.py"], "muon_step_stacked")
     f_base = _load_function(_SOURCES["baseline.py"], "muon_step_stacked")
     mu = 0.95
     for r, c in _SHAPES:
         grads, moms = _make_batch(3, r, c, seed=7 + r + c)
-        u1, m1 = f_train(grads.clone(), moms.clone(), mu)
+        u1, m1 = f_frozen(grads.clone(), moms.clone(), mu)
         u2, m2 = f_base(grads.clone(), moms.clone(), mu)
-        assert _max_abs_diff(u1, u2) == 0.0, f"train vs baseline update differ at ({r},{c})"
-        assert _max_abs_diff(m1, m2) == 0.0, f"train vs baseline momentum differ at ({r},{c})"
+        assert _max_abs_diff(u1, u2) == 0.0, f"frozen vs baseline update differ at ({r},{c})"
+        assert _max_abs_diff(m1, m2) == 0.0, f"frozen vs baseline momentum differ at ({r},{c})"

@@ -28,12 +28,12 @@ Gates: **code** (diff + unit tests, free) · **GPU** ($, a real Modal run — ne
 - [x] **`TRAIN_STEPS = 1000`** (DECIDED) — the fixed Track-B compute budget: 1000 steps = fixed tokens (batch size frozen — PLAN §3), ≈ a 17-min 1×H100 baseline. Score stays the LR-sweep AUC of final val loss @ 1000 steps; each submission runs 1000 steps × ~7 LR points. **Per-run constraint: ≤ 20 min *training time*** (honor system; excludes compile + val — modded-nanoGPT convention; PLAN §5). *(Data ceiling: 50 shards ≈ 9500 steps = 1 epoch — well above 1000.)*
 - [x] **GPU ($):** 20-step Modal smoke, then the calibration run → reference loss curve at 1× multiplier. *(Pin **H100** — baseline needs ≥40 GB, not `gpu=any`'s ~22 GB card; H100 sandboxes queue free-while-pending, so long timeout for overnight.)* **DONE 2026-07-06** — smoke (20 steps) exit 0, loss 4.920, official wall 150.8s. **Reference 1000-step baseline (1×H100): `final_val_loss = 2.759`, official `wall_time = 1037s` (~17 min)**, clean monotonic curve: step 125→3.494, 250→3.172, 500→2.941, 750→2.817, 1000→2.759. Fuller **~1h / 3800-step baseline: `final_val_loss = 2.567`, official `wall_time = 3530s` (~59 min)** — 3.8× the steps buys only ~0.19 lower loss (tail near-converged), and the timing fit held (predicted 3571s, measured 3530s, ~1%).
 
-## Phase 2 — Track B frozen runner (the superset)
-- [ ] Frozen module the agent imports: optimizer defs + hyperparams (Muon, AdamW), weight init + scale, base LRs, **batch size / tokens-per-step, and the # of steps (=1000)** (the last two = the fixed token budget; PLAN §3).
-- [ ] **Runner-injected LR multiplier** — the agent never sets it; the runner scales the base LRs per run.
-- [ ] Automatic param → optimizer assignment owned by the runner: 2D → Muon, everything else → AdamW.
-- [ ] Move the periodic `validate()` cadence out of `train.py` into `frozen_runner` (runner-owned, fixed cadence; PLAN §5).
-- [ ] **Training-time convention (modded-nanoGPT):** reference `train.py` warms up kernels then **resets the model to init before starting the clock** (excludes compile) and brackets out val — so the reported `training_time` is the honor-system 20-min-cap quantity (PLAN §5). Already excludes val; add the warmup+reset.
+## Phase 2 — Track B frozen runner (the superset) ✅ *(code; not yet GPU-run)*
+- [x] Frozen module the agent imports (`nanogpt_speedrun/frozen_optimizer.py`): `Muon`/`AdamW` defs + hyperparams, weight init + scale, base LRs, **batch size / tokens-per-step, and # of steps (=1000)** (the last two = the fixed token budget; PLAN §3). CPU-verified to reproduce the calibrated construction bit-exactly at `LR_MULT=1`.
+- [x] **Runner-injected LR multiplier** — `run_training_job(lr_mult=…)` sets `$LR_MULT`, which `frozen_optimizer` reads at import and bakes into the base LRs (`LR_EMBED` etc.). The agent never sets it.
+- [x] **Param → optimizer assignment = the agent's binary per-weight choice** (DECISION, revised — PLAN §3): NOT auto "2D → Muon" (embed + lm_head are 2D but belong on AdamW — that rule would break 2.759). The frozen module owns the optimizer *defs/hyperparams/LRs/init*; the reference `train.py` passes **explicit** Muon/AdamW param lists, so a new weight is a conscious "→ Muon"/"→ AdamW" edit.
+- [x] Moved the periodic `validate()` cadence out of `train.py` into `frozen_runner.should_validate` (runner-owned 125-then-25 cadence; PLAN §5).
+- [x] **Training-time convention (modded-nanoGPT):** reference `train.py` now warms up kernels on throwaway steps then **resets model → captured init + rebuilds optimizers + fresh loader before starting the clock** (excludes compile) and brackets out val — so `training_time` is the honor-system 20-min-cap quantity (PLAN §5). Reset is CPU-tested to restore init bit-exactly with empty optimizer state (trajectory-neutral by construction). *(The warmup/compile path itself is only exercisable on GPU — validate on the next GPU run.)*
 
 ## Phase 3 — Sweep driver + AUC (no agent)
 - [ ] Sweep driver: run an architecture across the held-out LR-multiplier grid → integrate val-loss over log(multiplier) → **AUC**.
@@ -58,4 +58,4 @@ Gates: **code** (diff + unit tests, free) · **GPU** ($, a real Modal run — ne
 - [ ] Full-size image publishing · 8×H100 · sp8192 tokenizer · larger sweeps · difficulty ladder · agent internet access.
 
 ---
-*Branch `phase0-foundation` @ `de9fd85`; Phase-0 streaming / re-sync / caller work uncommitted; 63 unit tests green.*
+*Branch `phase0-foundation` @ `83d3fca` (Phase 0–1 committed); Phase-2 work (`frozen_optimizer.py`, explicit param lists, LR-mult wiring, runner-owned cadence, warmup+reset) uncommitted; 90 unit tests green.*

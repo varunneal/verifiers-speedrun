@@ -14,20 +14,26 @@ Contract (PLAN §2):
   * `frozen_runner.finish(model, ...)` runs the final validate, stops the clock, emits the result.
 """
 
+import copy
 import os
 import time
 
 import torch
 from torch import Tensor, nn
-from torch.optim import AdamW
 import torch.nn.functional as F
 import torch.distributed as dist
 
 # The clock starts when frozen_runner is imported (its module-level t0). Import it early so the
 # official wall-time bracket covers the whole script (compile + training + validation), PLAN §5.
-# Flat import (PLAN §2): train.py is the torchrun entrypoint and the SSOT ships frozen_runner.py
-# alongside it in the box workdir — the `nanogpt_speedrun` package does not exist on the box.
+# Flat imports (PLAN §2): train.py is the torchrun entrypoint and the SSOT ships frozen_runner.py
+# AND frozen_optimizer.py alongside it in the box workdir — the `nanogpt_speedrun` package does
+# not exist on the box.
 import frozen_runner
+# Track B: the optimizers, their hyperparameters, the base LRs, the weight init, and the compute
+# budget are FROZEN — imported from here, not defined by the agent. The agent's remaining freedom
+# is the ARCHITECTURE (the GPT below) and the per-weight Muon-vs-AdamW assignment (the explicit
+# param lists further down). The runner-injected LR multiplier is already baked into fo.LR_*.
+import frozen_optimizer as fo
 
 
 # ─── Distributed Setup ─────────────────────────────────────────────────────────
@@ -48,8 +54,8 @@ assert 8 % world_size == 0
 
 VOCAB_SIZE = 4096
 SEQ_LEN = 1024
-BATCH_SIZE = 8 * 64 * 1024  # tokens per step across all GPUs
-MBS = 64  # microbatch size (sequences)
+BATCH_SIZE = fo.BATCH_SIZE  # tokens per step across all GPUs (FROZEN — the fixed token budget)
+MBS = 64  # microbatch size (sequences) — memory/grad-accum knob (grad-accum-invariant, not frozen)
 
 
 # ─── Architecture ─────────────────────────────────────────────────────────────
@@ -149,153 +155,117 @@ class GPT(nn.Module):
         return logits
 
 
-# ─── Muon Optimizer ──────────────────────────────────────────────────────────
-
-@torch.compile
-def muon_step_stacked(grads: Tensor, momentums: Tensor, mu: float) -> tuple[Tensor, Tensor]:
-    """Batched Muon update: momentum + nesterov + Newton-Schulz orthogonalization.
-
-    grads:     (N, rows, cols) bf16
-    momentums: (N, rows, cols) bf16
-    Returns:   (updates, new_momentums) both (N, rows, cols)
-
-    Stacks same-shape params into ONE compiled bmm instead of ~72 per-param Newton-Schulz calls
-    (the throughput optimization). Trajectory-identical to the per-param update — each param's
-    result depends only on its own grad+momentum, so batching order can't change it; verified
-    numerically vs the per-param reference to 0 max|diff| on square and both non-square shapes.
-    `tall` is captured from the ORIGINAL shape so the transpose-back is symmetric (a naive
-    `X.size(-2) > X.size(-1)` after the loop reads the already-transposed X → wrong for rows>cols).
-    """
-    momentums.lerp_(grads, 1 - mu)
-    updates = grads.lerp_(momentums, mu)
-
-    X = updates.bfloat16()
-    tall = updates.size(-2) > updates.size(-1)
-    if tall:
-        X = X.mT
-
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for _ in range(12):
-        A = X @ X.mT
-        B = -1.5 * A + 0.5 * A @ A
-        X = 2.0 * X + B @ X
-
-    if tall:
-        X = X.mT
-
-    X *= max(1, updates.size(-2) / updates.size(-1)) ** 0.5
-    return X, momentums
-
-class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=0.02, weight_decay=0, mu=0.95):
-        assert isinstance(params, list) and len(params) >= 1 and isinstance(params[0], torch.nn.Parameter)
-        params = sorted(params, key=lambda x: x.size(), reverse=True)
-        defaults = dict(lr=lr, weight_decay=weight_decay, mu=mu)
-        super().__init__(params, defaults)
-
-    @torch.no_grad()
-    def step(self):
-        for group in self.param_groups:
-            params = group["params"]
-            lr = group["lr"]
-            wd = group["weight_decay"]
-            mu = group["mu"]
-
-            # Determine which params this rank is responsible for (identical rank-sharding to the
-            # per-param version: params are pre-sorted by size, strided by world_size).
-            my_params = []
-            for base_i in range(0, len(params), world_size):
-                idx = base_i + rank
-                if idx < len(params):
-                    p = params[idx]
-                    if len(self.state[p]) == 0:
-                        self.state[p]["momentum"] = torch.zeros_like(p)
-                    my_params.append(p)
-
-            # Group this rank's params by shape, stack each bucket, run one batched Newton-Schulz.
-            shape_buckets: dict[tuple, list] = {}
-            for p in my_params:
-                shape_buckets.setdefault(p.shape, []).append(p)
-
-            for shape, bucket in shape_buckets.items():
-                grads = torch.stack([p.grad for p in bucket])                    # (N, rows, cols)
-                moms = torch.stack([self.state[p]["momentum"] for p in bucket])  # (N, rows, cols)
-
-                updates, new_moms = muon_step_stacked(grads, moms, mu)
-
-                for i, p in enumerate(bucket):
-                    self.state[p]["momentum"].copy_(new_moms[i])
-                    p.mul_(1 - lr * wd)
-                    p.add_(updates[i], alpha=-lr)
-
-            # Sync params across ranks. At world_size==1 each rank already owns and updates every
-            # param, so this all_gather degenerates to a self-copy (a provable value no-op) — skip it.
-            if world_size > 1:
-                params_pad = params + [torch.empty_like(params[-1])] * (world_size - len(params) % world_size)
-                for base_i in range(0, len(params_pad), world_size):
-                    dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
-
-
 # ─── Training ─────────────────────────────────────────────────────────────────
+# (Muon + its batched Newton-Schulz kernel are FROZEN — see frozen_optimizer.Muon /
+# frozen_optimizer.muon_step_stacked, imported as fo above.)
 
-TRAIN_STEPS = int(os.environ.get("TRAIN_STEPS", "10000"))
-COOLDOWN_FRAC = 0.7
-TIME_LIMIT = 7200  # 2 hours
+TRAIN_STEPS = fo.TRAIN_STEPS  # FROZEN step budget (default 1000; runner may override for smoke runs)
+TIME_LIMIT = 7200  # 2 hours (feedback-loop safety guard on the reference's own training_time)
 
 model = GPT(vocab_size=VOCAB_SIZE, num_layers=12, model_dim=768).cuda()
 model.compile(dynamic=False)
 
-for name, p in model.named_parameters():
-    w = p.data
-    if name.endswith("weight"):
-        if "proj" in name:
-            w.zero_()
-        elif "embed" in name:
-            w.normal_()
-        else:
-            w.normal_(std=0.33**0.5 / w.size(-1)**0.5)
-    elif name.endswith("bias"):
-        w.zero_()
-    elif name.endswith("gains"):
-        w.normal_(mean=1, std=0)
+# FROZEN weight init (scheme + scale, co-tuned with the LRs → frozen; PLAN §3).
+fo.init_weights(model)
 
 for p in model.parameters():
     dist.broadcast(p.detach(), 0)
 
-optimizer1 = AdamW([dict(params=[model.embed.weight], lr=0.7),
-                    dict(params=[model.lm_head.weight], lr=0.004),
-                    dict(params=[p for p in model.parameters() if p.ndim < 2], lr=0.015)],
-                   betas=(0.8, 0.95), eps=1e-10, weight_decay=0.001, fused=True)
-optimizer2 = Muon([p for p in model.blocks.parameters() if p.ndim >= 2],
-                  lr=0.025, weight_decay=0.05)
-optimizers = [optimizer1, optimizer2]
-for opt in optimizers:
-    for group in opt.param_groups:
-        group["initial_lr"] = group["lr"]
+# ── Optimizer assignment: each parameter goes to EXACTLY ONE of Muon / AdamW ──────────────────
+# This is the agent's one lever over the (otherwise frozen) optimizers: the binary choice of
+# WHICH optimizer each weight belongs to. The lists are EXPLICIT on purpose — when you add a new
+# weight to the architecture, slot it here deliberately (2D hidden matrix → Muon; embedding /
+# output head / 1D gain+bias → AdamW). The optimizer defs, their hyperparameters, and the base
+# LRs (fo.LR_*, already carrying the runner-injected multiplier) are frozen — don't redefine them.
 
-# Train-only stream from the frozen runner (the agent never receives the val set; validation is
-# owned by frozen_runner.validate / .finish).
+# 2D hidden matrices → Muon (one entry per matrix; extend this when you add hidden weights).
+muon_params = []
+for block in model.blocks:
+    muon_params += [
+        block.attn.q.weight, block.attn.k.weight, block.attn.v.weight, block.attn.proj.weight,
+        block.mlp.fc.weight, block.mlp.proj.weight,
+    ]
+
+# Everything else → AdamW: the input embedding, the output head, and all 1D gains + biases.
+scalar_params = [p for p in model.parameters() if p.ndim < 2]
+
+def build_optimizers():
+    """Construct the FROZEN optimizers over the agent's chosen param lists, capturing each group's
+    base LR as `initial_lr` (the per-step schedule scales from it). Called once up front and again
+    after the warmup reset below, so the timed run gets pristine (empty-momentum) optimizer state."""
+    opts = [
+        fo.AdamW([dict(params=[model.embed.weight], lr=fo.LR_EMBED),
+                  dict(params=[model.lm_head.weight], lr=fo.LR_HEAD),
+                  dict(params=scalar_params, lr=fo.LR_SCALAR)]),
+        fo.Muon(muon_params, lr=fo.LR_MUON),
+    ]
+    for opt in opts:
+        for group in opt.param_groups:
+            group["initial_lr"] = group["lr"]
+    return opts
+
+optimizers = build_optimizers()
+
+# ── Warmup kernels OFF the training-time clock, then reset to the exact init ───────────────────
+# modded-nanoGPT convention (train_gpt.py 2077→2105→2122): torch.compile's one-time kernel build
+# is a fixed cost that doesn't help reach lower loss, so it is EXCLUDED from the honor-system
+# training_time (PLAN §5; the official frozen_runner wall still counts it). We run a few THROWAWAY
+# training steps to force compilation of every train-path kernel (fwd/bwd, the batched-Muon shape
+# buckets, the AdamW step), then RESET: restore the model to its exact captured init, rebuild the
+# optimizers with empty state, and open a fresh train loader at data position 0. The warmup's
+# updates are entirely discarded, so the timed loop below starts from precisely the state a
+# no-warmup run would — the scored loss is unchanged by construction. (The eval/validate path is
+# already excluded from training_time — it's bracketed out of every val below — so it needn't be
+# warmed here.)
+WARMUP_STEPS = 3
+initial_state = copy.deepcopy(model.state_dict())
+warmup_loader = frozen_runner.get_train_loader(
+    BATCH_SIZE, SEQ_LEN, device=device, world_size=world_size, rank=rank
+)
+for _ in range(WARMUP_STEPS):
+    batch = next(warmup_loader, None)
+    if batch is None:
+        break
+    inputs, targets = batch
+    for i in range(len(inputs) // MBS):
+        mb_targets = targets[i*MBS:(i+1)*MBS]
+        logits = model(inputs[i*MBS:(i+1)*MBS])
+        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction="sum")
+        loss.backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+    for opt in optimizers:
+        opt.step()
+    model.zero_grad(set_to_none=True)
+
+# Reset — discard warmup entirely: params → captured init, optimizers → fresh, data → position 0.
+model.zero_grad(set_to_none=True)
+model.load_state_dict(initial_state)
+optimizers = build_optimizers()
+del warmup_loader, initial_state
+
+# Train-only stream from the frozen runner (created AFTER warmup so timed training starts at the
+# beginning of the data; the agent never receives the val set — validation is owned by
+# frozen_runner.validate / .finish).
 train_loader = frozen_runner.get_train_loader(
     BATCH_SIZE, SEQ_LEN, device=device, world_size=world_size, rank=rank
 )
 
-def lr_schedule(step):
-    progress = step / TRAIN_STEPS
-    if progress < 1 - COOLDOWN_FRAC:
-        return 1.0
-    return (1 - progress) / COOLDOWN_FRAC
-
 # `training_time` is the reference's OWN feedback instrumentation (for the periodic prints and the
-# TIME_LIMIT guard). It is NOT the official score — the official wall-time comes from
-# frozen_runner.finish (the import->finish bracket, which additionally counts validation, PLAN §5).
+# TIME_LIMIT guard) and is now the honor-system 20-min-cap quantity — it EXCLUDES compile (warmed
+# up above) and validation (bracketed out below). It is NOT the official score — the official
+# wall-time comes from frozen_runner.finish (the import->finish bracket, which counts compile +
+# validation too, PLAN §5).
 training_time = 0
 dist.barrier()
 t0 = time.perf_counter()
 
 for step in range(TRAIN_STEPS + 1):
     # Validation (feedback only; a pure read — no optimizer step, so the trajectory is unchanged).
-    val_step_freq = 125 if step / TRAIN_STEPS < 0.9 else 25
-    if step % val_step_freq == 0 or step == TRAIN_STEPS:
+    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the
+    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.
+    if frozen_runner.should_validate(step, TRAIN_STEPS):
         dist.barrier()
         training_time += time.perf_counter() - t0
         val_loss = frozen_runner.validate(model, device=device, world_size=world_size)
@@ -325,7 +295,7 @@ for step in range(TRAIN_STEPS + 1):
         assert p.grad is not None
         dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
 
-    eta = lr_schedule(step)
+    eta = fo.lr_schedule(step)
     for opt in optimizers:
         for group in opt.param_groups:
             group["lr"] = group["initial_lr"] * eta

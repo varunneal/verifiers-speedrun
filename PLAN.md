@@ -231,20 +231,26 @@ The interesting research contribution. Constrain the agent so it's *only* doing
 
 **Allowed to touch:**
 - The **architecture** (depth/width, head dim, MLP ratio, norm placement, etc.).
+- The **param → optimizer assignment** — which optimizer each weight belongs to (see below). A
+  binary per-weight choice; legitimately part of architecture design.
 - **[DECISION — tentative]** *maybe* the **cooldown fraction** (the one LR-schedule knob:
   schedule is steady-then-cooldown; cooldown fraction is the only exposed dial). Leaning
   toward exposing it, but not committed — start with it frozen, revisit.
 
-**Automatic param → optimizer assignment (frozen logic, not agent-configurable):**
-The frozen runner owns the mapping from parameters to optimizers. The rule is fixed:
-- All **2D parameters** → Muon.
-- All **other parameters** (1D biases, gains, embeddings, lm_head) → AdamW.
-
-The agent **cannot** change this assignment, declare additional optimizers, or alter the
-logic behind param groups. The agent defines the architecture; the frozen optimizer
-machinery introspects the resulting model's parameters by shape and assigns them
-automatically. This keeps the LR-sensitivity measurement clean — the architecture is the
-only variable.
+**Param → optimizer assignment = the agent's one binary choice per weight (DECISION, revised).**
+The *optimizer machinery* is frozen — the `Muon`/`AdamW` definitions, their hyperparameters, the
+base LRs, the weight init, and the compute budget live in `frozen_optimizer` and the agent imports
+(does not redefine) them. What the agent still controls is *which* optimizer each weight goes to: it
+passes **explicit param lists** to the frozen `Muon(...)` / `AdamW(...)`. This is one binary choice
+per weight and is legitimately architecture design (a new weight the agent introduces has to be
+placed *somewhere*), so it stays with the agent rather than being auto-derived. The reference
+`train.py` writes those lists explicitly — 2D hidden matrices → Muon; the embedding, the output
+head, and all 1D gains+biases → AdamW (the calibrated baseline's split) — so adding a weight is a
+conscious "→ Muon"/"→ AdamW" decision. (Deliberately **not** an automatic "all 2D → Muon" rule: the
+embedding and `lm_head` are 2D yet belong on AdamW, so a shape rule would misroute them and break
+the 2.759 reference.) The LR-sensitivity measurement stays clean because the frozen *machinery*
+(defs / hyperparameters / base LRs / init / budget) — not the assignment — is what's held fixed
+across the sweep.
 
 **The metric: area under an LR-sensitivity curve.** We sweep a **held-out set of LR
 multipliers** (not random — a fixed held-out grid), e.g.

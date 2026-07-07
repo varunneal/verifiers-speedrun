@@ -25,6 +25,7 @@ import pytest
 from verifiers.v1.runtimes.base import ProgramResult
 
 from nanogpt_speedrun.training import (
+    FROZEN_OPTIMIZER_FILENAME,
     FROZEN_RUNNER_FILENAME,
     LOG_FILENAME,
     RESULT_FILENAME,
@@ -52,6 +53,16 @@ def _real_frozen_runner_source() -> bytes:
     return (
         resources.files("nanogpt_speedrun")
         .joinpath("frozen_runner.py")
+        .read_text(encoding="utf-8")
+        .encode()
+    )
+
+
+def _real_frozen_optimizer_source() -> bytes:
+    """The exact bytes of our installed `frozen_optimizer.py` — the SSOT ships it too (Track B)."""
+    return (
+        resources.files("nanogpt_speedrun")
+        .joinpath("frozen_optimizer.py")
         .read_text(encoding="utf-8")
         .encode()
     )
@@ -235,6 +246,15 @@ def test_ships_train_py_and_our_frozen_runner(monkeypatch):
     assert b"def finish(" in shipped
     assert b"RESULT_FILENAME" in shipped
 
+    # OUR frozen_optimizer.py (Track B) was shipped too — the reference train.py imports it and it
+    # reads the runner-injected $LR_MULT.
+    shipped_opt = fake.written[FROZEN_OPTIMIZER_FILENAME]
+    assert FROZEN_OPTIMIZER_FILENAME == "frozen_optimizer.py"
+    assert shipped_opt == _real_frozen_optimizer_source()
+    assert b"LR_MULT" in shipped_opt
+    assert b"class Muon(" in shipped_opt
+    assert b"def init_weights(" in shipped_opt
+
 
 def test_ships_our_frozen_runner_regardless_of_agent_code(monkeypatch):
     """The frozen runner is OURS no matter what the agent puts in `code` (§2 trust anchor)."""
@@ -264,6 +284,7 @@ def test_lifecycle_order(monkeypatch):
         "start",
         "write",  # train.py
         "write",  # frozen_runner.py
+        "write",  # frozen_optimizer.py
         "run_background",  # detached launch
         "read",  # sentinel MISS
         "run",  # live tail
@@ -272,8 +293,8 @@ def test_lifecycle_order(monkeypatch):
         "read",  # recover result.json
         "stop",
     ]
-    # train.py is written before frozen_runner.py (insertion order preserved).
-    assert list(fake.written) == ["train.py", FROZEN_RUNNER_FILENAME]
+    # train.py is written before the frozen modules (insertion order preserved).
+    assert list(fake.written) == ["train.py", FROZEN_RUNNER_FILENAME, FROZEN_OPTIMIZER_FILENAME]
     # Recovery reads the log BEFORE result.json, both before stop.
     assert fake.read_paths[-2:] == [LOG_FILENAME, RESULT_FILENAME]
 
@@ -288,7 +309,7 @@ def test_stop_called_when_launch_raises(monkeypatch):
         )
 
     # The detached launch blew up before we could poll, but the `finally` still tears down.
-    assert fake.methods() == ["start", "write", "write", "run_background", "stop"]
+    assert fake.methods() == ["start", "write", "write", "write", "run_background", "stop"]
 
 
 # ─── PYTHONUNBUFFERED + TRAIN_STEPS + extra env are wired into the launch env ──
@@ -302,6 +323,7 @@ def test_launch_env_has_unbuffered_and_train_steps(monkeypatch):
             "print('hi')",
             SimpleNamespace(gpu="H100"),
             n_steps=5,
+            lr_mult=2.5,
             env={"FOO": "bar"},
             poll_interval=0,
         )
@@ -310,7 +332,16 @@ def test_launch_env_has_unbuffered_and_train_steps(monkeypatch):
     assert fake.bg_env is not None
     assert fake.bg_env["PYTHONUNBUFFERED"] == "1"
     assert fake.bg_env["TRAIN_STEPS"] == "5"
+    assert fake.bg_env["LR_MULT"] == "2.5"  # Track B runner-injected multiplier
     assert fake.bg_env["FOO"] == "bar"
+
+
+def test_lr_mult_absent_when_not_passed(monkeypatch):
+    fake = FakeRuntime()
+    _patch_make_runtime(monkeypatch, fake)
+    asyncio.run(run_training_job("print('hi')", SimpleNamespace(gpu="H100"), poll_interval=0))
+    # No lr_mult ⇒ no LR_MULT env ⇒ frozen_optimizer falls back to its default 1.0 (the 1× point).
+    assert fake.bg_env is not None and "LR_MULT" not in fake.bg_env
 
 
 # ─── TIMEOUT RECOVERY: the regression test for the whole streaming fix ─────────

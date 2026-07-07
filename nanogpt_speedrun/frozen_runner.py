@@ -187,6 +187,19 @@ def chunked_cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor,
 
 # ─── Validation (frozen; owns the val CE and val targets) ──────────────────────
 
+def should_validate(step: int, total_steps: int) -> bool:
+    """Runner-owned periodic-validation cadence for the agent's FEEDBACK (PLAN §5).
+
+    Validate more often near the end, where the LR cooldown makes the loss move fast: every 125
+    steps through the first 90% of training, every 25 thereafter, and always on the final step.
+    This is only the feedback cadence — the SCORED validation is separate: `finish()` runs it once
+    at the very end regardless. Moving this out of `train.py` keeps the cadence (and thus how often
+    the loss is read) frozen-side rather than agent-controlled.
+    """
+    freq = 125 if step / total_steps < 0.9 else 25
+    return step % freq == 0 or step == total_steps
+
+
 def validate(model, *, device, world_size: int) -> float:
     """Compute the official held-out validation loss.
 

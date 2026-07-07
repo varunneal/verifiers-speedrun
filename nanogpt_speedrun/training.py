@@ -40,6 +40,12 @@ RESULT_FILENAME = "result.json"
 # `import frozen_runner`; this is the file that import resolves to.
 FROZEN_RUNNER_FILENAME = "frozen_runner.py"
 
+# The frozen-optimizer module (Track B): frozen optimizer/init/base-LR/budget the agent imports as
+# `import frozen_optimizer`. Shipped ALWAYS (like frozen_runner) — the reference train.py imports
+# it, and it is the module that reads the runner-injected `$LR_MULT`. Unused by Track A scripts
+# that don't import it; harmless to ship regardless.
+FROZEN_OPTIMIZER_FILENAME = "frozen_optimizer.py"
+
 # The combined stdout+stderr log the DETACHED training process streams to, in the box workspace.
 # We launch training via ``run_background(..., LOG_FILENAME)`` and poll THIS file from the host so
 # that partial output survives a timeout/crash — ``runtime.run()`` would instead buffer everything
@@ -65,6 +71,19 @@ def _frozen_runner_source() -> bytes:
     so it works from any cwd and does NOT import the module body (i.e. no torch import here).
     """
     src = resources.files(__package__).joinpath(FROZEN_RUNNER_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    return src.encode()
+
+
+def _frozen_optimizer_source() -> bytes:
+    """Read OUR trusted `frozen_optimizer.py` source to ship it into the run's workdir.
+
+    Like `_frozen_runner_source`, this is a trusted module WE always ship (Track B's frozen
+    optimizer/init/base-LR/budget). Read via `importlib.resources` so it works from any cwd and
+    without importing the module body (no torch import here).
+    """
+    src = resources.files(__package__).joinpath(FROZEN_OPTIMIZER_FILENAME).read_text(
         encoding="utf-8"
     )
     return src.encode()
@@ -118,6 +137,7 @@ async def run_training_job(
     runtime_cfg: RuntimeConfig,
     *,
     n_steps: int | None = None,
+    lr_mult: float | None = None,
     env: dict | None = None,
     setup_cmd: str | None = None,
     timeout: float | None = None,
@@ -139,8 +159,12 @@ async def run_training_job(
             its `gpu` field to size `torchrun --nproc_per_node`.
         n_steps: If given, passed to the script as the `TRAIN_STEPS` env var (the baseline
             reads `os.environ.get("TRAIN_STEPS", ...)`) — short runs make smoke tests cheap.
+        lr_mult: Track B's runner-injected LR multiplier. If given, passed as the `LR_MULT` env
+            var that `frozen_optimizer` reads at import to scale all base LRs uniformly — this is
+            the swept quantity (the agent never sets it). `None` ⇒ unset ⇒ the frozen module's
+            default 1.0 (the calibrated 1× point).
         env: Extra environment variables for the training process (merged; `TRAIN_STEPS`
-            from `n_steps` takes precedence).
+            from `n_steps` and `LR_MULT` from `lr_mult` take precedence).
         setup_cmd: Optional shell command run in the box BEFORE torchrun (outside train.py's
             timer, so it doesn't affect the measured wall-time). Used to install extra system
             deps the image lacks (e.g. a C compiler for torch.compile). Temporary escape hatch —
@@ -172,6 +196,8 @@ async def run_training_job(
     run_env["PYTHONUNBUFFERED"] = "1"
     if n_steps is not None:
         run_env["TRAIN_STEPS"] = str(n_steps)
+    if lr_mult is not None:
+        run_env["LR_MULT"] = str(lr_mult)
 
     argv = [
         "torchrun",
@@ -191,6 +217,9 @@ async def run_training_job(
         # agent's `code` is ONLY ever train.py; frozen_runner is always OURS (the trust anchor).
         await runtime.write("train.py", code.encode())
         await runtime.write(FROZEN_RUNNER_FILENAME, _frozen_runner_source())
+        # Track B's frozen optimizer/init/base-LR/budget — the reference train.py imports it, and
+        # it reads the `$LR_MULT` we inject above. Shipped ALWAYS (trusted, like frozen_runner).
+        await runtime.write(FROZEN_OPTIMIZER_FILENAME, _frozen_optimizer_source())
 
         # Optional pre-run setup (e.g. install a C compiler for torch.compile). Runs BEFORE
         # torchrun as a blocking `run` — it's short, outside train.py's timer, and buffering its

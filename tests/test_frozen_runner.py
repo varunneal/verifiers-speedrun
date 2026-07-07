@@ -22,6 +22,25 @@ import torch.distributed as dist
 from nanogpt_speedrun import frozen_runner
 
 
+# ─── Runner-owned validation cadence (PLAN §5) ─────────────────────────────────
+
+def test_should_validate_cadence():
+    total = 1000
+
+    def old_inline(step):  # the exact cadence that used to live in train.py
+        freq = 125 if step / total < 0.9 else 25
+        return step % freq == 0 or step == total
+
+    # frozen_runner.should_validate reproduces the old inline cadence for every step.
+    assert all(frozen_runner.should_validate(s, total) == old_inline(s) for s in range(total + 1))
+
+    hits = [s for s in range(total + 1) if frozen_runner.should_validate(s, total)]
+    assert hits[:7] == [0, 125, 250, 375, 500, 625, 750]   # every 125 through 90%
+    assert hits[-6:] == [875, 900, 925, 950, 975, 1000]    # every 25 in the last 10%, incl. final
+    assert frozen_runner.should_validate(total, total)     # always validates on the final step
+    assert not frozen_runner.should_validate(1, total)     # a plain step is not a val step
+
+
 # ─── Importability (no CUDA / no dist required at import) ───────────────────────
 
 def test_imports_without_cuda_or_dist():
