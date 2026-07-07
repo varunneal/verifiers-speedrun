@@ -30,7 +30,7 @@ import sys
 from verifiers.v1.runtimes import make_runtime
 from verifiers.v1.runtimes.modal import ModalConfig
 
-IMAGE = os.environ.get("IMAGE", "ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1a")
+IMAGE = os.environ.get("IMAGE", "ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1b")
 GPU = os.environ.get("GPU", "H100")  # e.g. "H100", "A100", "any"
 PROVISION_TIMEOUT = float(os.environ.get("PROVISION_TIMEOUT", "300"))  # bound the start() wait
 

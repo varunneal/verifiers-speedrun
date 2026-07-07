@@ -12,9 +12,18 @@
 # `COPY --from=data /data /data`) overflowed the local builder's disk — the COPY duplicates the
 # ~10GB data layer (source layer + the compressed diff written to the content store), needing
 # ~40GB+ transient. Downloading straight into the final image removes that duplication (~33GB
-# peak). Cost: `huggingface_hub` remains in the image (~100MB) — harmless, since the only runtime
-# training dep is torch (baseline/frozen_runner import torch + stdlib only), so an extra package
-# never forces a rebuild. Rebuild only when the DATA changes (sp4096↔sp8192, shard count, val set).
+# peak). Cost: `huggingface_hub` remains in the image (~100MB) — harmless.
+#
+# BAKED DEPS (P1.e decision): torch + numpy + a C compiler (build-essential).
+# torch.compile/Triton need a C compiler the slim base lacks (previously bridged per-run via
+# `run_training_job(setup_cmd=...)` apt-get, outside the timer), and agents commonly reach for
+# numpy in their scripts. Baking these removes the per-run apt latency and stops numpy-using
+# scripts from crashing. NOTE: we do NOT apt-install python3-dev — the interpreter here is the
+# from-source /usr/local/bin/python3.12 whose headers (/usr/local/include/python3.12/Python.h)
+# already ship in the base image; distro python3-dev would pull a *different* python3.13 whose
+# postinst SIGSEGVs under QEMU amd64-on-arm64 cross-build anyway. build-essential's gcc + those
+# headers are what inductor uses. Rebuild when the DATA changes (sp4096↔sp8192, shard count,
+# val set) OR when these baked DEPS change.
 #
 # Result: data at /data/sp4096/fineweb_train_*.bin (50) + /data/sp4096/fineweb_val_*.bin (1),
 # exactly where baseline.py / frozen_runner.py glob.
@@ -37,6 +46,15 @@ RUN pip install --no-cache-dir "huggingface_hub" && \
     python -c "from huggingface_hub import snapshot_download; \
 snapshot_download(repo_id='varunneal/fineweb-tokenized', repo_type='dataset', \
 allow_patterns='sp4096/*', local_dir='/data')"
+
+# Baked C compiler + numpy (see BAKED DEPS note in the header). Placed AFTER the ~10GB data layer
+# so editing/adding these never invalidates that expensive layer's cache. build-essential gives
+# torch.compile/Triton a C compiler (base image already ships the python3.12 headers); numpy is a
+# common agent-script dependency. We deliberately do NOT install python3-dev (see header note).
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir numpy
 
 # Integrity gate (tiny final layer). Run inside the image with:  python /app/verify_image.py
 COPY docker/verify_image.py /app/verify_image.py

@@ -20,7 +20,12 @@
 set -euo pipefail
 
 # --- config (override via env) ---
-IMAGE="${IMAGE:-ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1}"
+# Canonical tag is sp4096-v1b (the normalized, Modal-safe manifest; see normalize_manifest.py).
+# BUMP THE TAG ON EVERY REBUILD (v1b -> v1c -> ...). Do NOT overwrite an existing tag: Modal
+# caches its materialized `from_registry` image by the tag STRING, so re-pushing new content to
+# the same tag leaves Modal serving the STALE old image (observed 2026-07-01: an overwritten
+# sp4096-v1a still ran without the freshly-baked numpy/gcc). A new tag string forces a fresh pull.
+IMAGE="${IMAGE:-ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1b}"
 TORCH_VERSION="${TORCH_VERSION:-2.12.1}"
 # Modal/Prime H100 sandboxes are x86_64, so the image MUST be linux/amd64. On Apple Silicon
 # (colima) docker builds arm64 by default, which would fail to run on Modal — force amd64.
