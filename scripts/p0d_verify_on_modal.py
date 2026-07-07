@@ -15,8 +15,8 @@ path (the same host-side spawn the SSOT/`verify` use), runs the baked-in
 so the sandbox needs no network (Modal still pulls the public image on its own infra).
 
 Run (after the image is built, pushed, and made PUBLIC):
-    .venv/bin/python scripts/p0d_verify_on_modal.py
-    IMAGE=ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1 .venv/bin/python scripts/p0d_verify_on_modal.py
+    .venv/bin/python scripts/p0d_verify_on_modal.py                          # digest-pinned SSOT
+    IMAGE=ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1b .venv/bin/python scripts/p0d_verify_on_modal.py
 
 Costs a few minutes of H100 time (image pull + verify). Exits 0 on PASS, 1 on FAIL.
 """
@@ -27,10 +27,12 @@ import asyncio
 import os
 import sys
 
+from nanogpt_speedrun.image import TRAINING_IMAGE
 from verifiers.v1.runtimes import make_runtime
 from verifiers.v1.runtimes.modal import ModalConfig
 
-IMAGE = os.environ.get("IMAGE", "ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1b")
+# Digest-pinned SSOT (nanogpt_speedrun/image.py); env override for probing alternate images.
+IMAGE = os.environ.get("IMAGE", TRAINING_IMAGE)
 GPU = os.environ.get("GPU", "H100")  # e.g. "H100", "A100", "any"
 PROVISION_TIMEOUT = float(os.environ.get("PROVISION_TIMEOUT", "300"))  # bound the start() wait
 

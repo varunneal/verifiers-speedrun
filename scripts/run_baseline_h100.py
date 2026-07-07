@@ -11,7 +11,7 @@ Env knobs:
   TRAIN_STEPS     step count (20 = quick smoke; 10000 = full ~1h baseline on 1xH100)
   RUN_TIMEOUT     overall wall bound in seconds (smoke ~1200; full ~9000)
   TAG             output filename tag (e.g. "smoke" / "full")
-  IMAGE           registry image (default the normalized sp4096-v1b; bump tag on every rebuild)
+  IMAGE           registry image (default: the digest-pinned SSOT in nanogpt_speedrun/image.py)
 
 Writes runs/<TAG>_<GPU>_result.json and runs/<TAG>_<GPU>.log (live-tailed during the run, then
 overwritten with the full recovered log). Exit codes: 0 = real (loss,time); 1 = run produced no
@@ -33,10 +33,13 @@ import time
 import traceback
 from pathlib import Path
 
+from nanogpt_speedrun.image import TRAINING_IMAGE
 from nanogpt_speedrun.training import run_training_job
 from verifiers.v1.runtimes.modal import ModalConfig
 
-IMAGE = os.environ.get("IMAGE", "ghcr.io/varunneal/nanogpt-speedrun:sp4096-v1b")
+# Digest-pinned SSOT (nanogpt_speedrun/image.py) — never a mutable tag (stale-materialization bug).
+# The env override stays for probing alternate images during development.
+IMAGE = os.environ.get("IMAGE", TRAINING_IMAGE)
 # Which script to ship as the torchrun entrypoint. Default is the frozen-runner reference
 # (train.py). Point at baseline.py to probe the standalone reference directly (it self-times and
 # prints FINAL_VAL_LOSS/WALL_TIME, which run_training_job picks up via its stdout fallback).
