@@ -168,30 +168,33 @@ class GPT(nn.Module):
 
 # ─── Muon Optimizer ──────────────────────────────────────────────────────────
 
-def zeropower_via_newtonschulz5(G: Tensor) -> Tensor:
-    assert G.ndim >= 2
-    X = G.bfloat16()
-    if G.size(-2) > G.size(-1):
+@torch.compile
+def muon_step_stacked(grads: Tensor, momentums: Tensor, mu: float) -> tuple[Tensor, Tensor]:
+    """Batched Muon update: momentum + nesterov + Newton-Schulz orthogonalization.
+
+    grads:     (N, rows, cols) bf16
+    momentums: (N, rows, cols) bf16
+    Returns:   (updates, new_momentums) both (N, rows, cols)
+    """
+    momentums.lerp_(grads, 1 - mu)
+    updates = grads.lerp_(momentums, mu)
+
+    X = updates.bfloat16()
+    tall = updates.size(-2) > updates.size(-1)
+    if tall:
         X = X.mT
 
     X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    a, b, c = 2, -1.5, 0.5
     for _ in range(12):
         A = X @ X.mT
-        B = b * A + c * A @ A
-        X = a * X + B @ X
+        B = -1.5 * A + 0.5 * A @ A
+        X = 2.0 * X + B @ X
 
-    if G.size(-2) > G.size(-1):
+    if tall:
         X = X.mT
-    return X
 
-@torch.compile
-def muon_update(grad, momentum, mu=0.95, nesterov=True):
-    momentum.lerp_(grad, 1 - mu)
-    update = grad.lerp_(momentum, mu) if nesterov else momentum
-    update = zeropower_via_newtonschulz5(update)
-    update *= max(1, grad.size(-2) / grad.size(-1))**0.5
-    return update
+    X *= max(1, updates.size(-2) / updates.size(-1)) ** 0.5
+    return X, momentums
 
 class Muon(torch.optim.Optimizer):
     def __init__(self, params, lr=0.02, weight_decay=0, mu=0.95):
@@ -204,20 +207,40 @@ class Muon(torch.optim.Optimizer):
     def step(self):
         for group in self.param_groups:
             params = group["params"]
-            params_pad = params + [torch.empty_like(params[-1])] * (world_size - len(params) % world_size)
+            lr = group["lr"]
+            wd = group["weight_decay"]
+            mu = group["mu"]
+
+            # Determine which params this rank is responsible for
+            my_params = []
             for base_i in range(0, len(params), world_size):
-                if base_i + rank < len(params):
-                    p = params[base_i + rank]
-                    state = self.state[p]
-                    if len(state) == 0:
-                        state["momentum"] = torch.zeros_like(p)
-                    update = muon_update(p.grad, state["momentum"], mu=group["mu"])
-                    p.mul_(1 - group["lr"] * group["weight_decay"])
-                    p.add_(update, alpha=-group["lr"])
-                if world_size > 1:
-                    # At world_size==1 each rank already owns and updates every param, so this
-                    # all_gather degenerates to a self-copy (output list == input tensor) — a
-                    # provable value no-op. Skip it; parameters are byte-identical either way.
+                idx = base_i + rank
+                if idx < len(params):
+                    p = params[idx]
+                    if len(self.state[p]) == 0:
+                        self.state[p]["momentum"] = torch.zeros_like(p)
+                    my_params.append(p)
+
+            # Group by shape, stack, and process each bucket
+            shape_buckets: dict[tuple, list] = {}
+            for p in my_params:
+                shape_buckets.setdefault(p.shape, []).append(p)
+
+            for shape, bucket in shape_buckets.items():
+                grads = torch.stack([p.grad for p in bucket])                    # (N, rows, cols)
+                moms = torch.stack([self.state[p]["momentum"] for p in bucket])  # (N, rows, cols)
+
+                updates, new_moms = muon_step_stacked(grads, moms, mu)
+
+                for i, p in enumerate(bucket):
+                    self.state[p]["momentum"].copy_(new_moms[i])
+                    p.mul_(1 - lr * wd)
+                    p.add_(updates[i], alpha=-lr)
+
+            # Sync params across ranks
+            if world_size > 1:
+                params_pad = params + [torch.empty_like(params[-1])] * (world_size - len(params) % world_size)
+                for base_i in range(0, len(params_pad), world_size):
                     dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
 
 
