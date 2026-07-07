@@ -19,8 +19,12 @@ run we read THAT file (not agent-printed stdout) to obtain the official score.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shlex
+import time
 from importlib import resources
+from pathlib import Path
 
 from verifiers.v1.runtimes import RuntimeConfig, make_runtime
 from verifiers.v1.runtimes.base import parse_gpu
@@ -35,6 +39,22 @@ RESULT_FILENAME = "result.json"
 # `nanogpt_speedrun` package does NOT exist on the box, so `train.py` does a flat
 # `import frozen_runner`; this is the file that import resolves to.
 FROZEN_RUNNER_FILENAME = "frozen_runner.py"
+
+# The combined stdout+stderr log the DETACHED training process streams to, in the box workspace.
+# We launch training via ``run_background(..., LOG_FILENAME)`` and poll THIS file from the host so
+# that partial output survives a timeout/crash — ``runtime.run()`` would instead buffer everything
+# in the box and hand back nothing on a non-clean exit (the bug this fix closes).
+LOG_FILENAME = "train.log"
+
+# Completion sentinel: the launch wrapper writes torchrun's exit code here AFTER it exits. Because
+# the API gives no exit code / liveness for a detached job, the appearance of this file is how the
+# host poll learns the run finished. It is written strictly AFTER torchrun exits, i.e. AFTER
+# ``frozen_runner.finish()`` has already emitted ``result.json`` — so there is no read race.
+RUN_STATUS_FILENAME = "run_status"
+
+# Per-call timeout for each host->box poll op (read sentinel / tail). A single flaky or hung remote
+# call must not wedge the poll loop past its deadline, so every poll-time call is bounded by this.
+_POLL_CALL_TIMEOUT = 60.0
 
 
 def _frozen_runner_source() -> bytes:
@@ -100,11 +120,18 @@ async def run_training_job(
     n_steps: int | None = None,
     env: dict | None = None,
     setup_cmd: str | None = None,
+    timeout: float | None = None,
+    poll_interval: float = 15.0,
+    log_path: str | Path | None = None,
+    log_tail_bytes: int = 65536,
 ) -> tuple[float | None, float | None, str]:
     """Provision a fresh GPU box, run `code` as `train.py` under torchrun, return its result.
 
-    Ships OUR `frozen_runner.py` next to the agent's `train.py` (the trust anchor, §2), runs
-    torchrun, then reads the trusted `result.json` the frozen runner emits to obtain the score.
+    Ships OUR `frozen_runner.py` next to the agent's `train.py` (the trust anchor, §2), launches
+    torchrun **detached** to a log file, and polls that log + a completion sentinel from the host.
+    On completion OR the internal `timeout`, it recovers the FULL log and the trusted `result.json`
+    BEFORE tearing the box down — so a run that overruns or crashes still yields its partial logs
+    (and any partial data), which the old buffer-and-return-on-clean-exit path silently dropped.
 
     Args:
         code: The full text of `train.py` to execute (the agent's script, or the baseline).
@@ -118,11 +145,20 @@ async def run_training_job(
             timer, so it doesn't affect the measured wall-time). Used to install extra system
             deps the image lacks (e.g. a C compiler for torch.compile). Temporary escape hatch —
             the durable fix is baking such deps into the image.
+        timeout: Internal wall bound (seconds) for the training phase — the host poll loop's
+            deadline. When it elapses, the loop stops, recovers the partial log, and returns
+            `(None, None, <logs incl. TIMEOUT marker>)`. `None` ⇒ unbounded (poll until the
+            sentinel appears). This is the PRIMARY bound; the caller's outer `wait_for` is a backstop.
+        poll_interval: Seconds slept between polls (tests pass `0` for no real sleep).
+        log_path: If set, the LOCAL host file overwritten with the log tail each poll — live
+            tailing for the calibration script. `None` for the agent `run` / `verify` paths.
+        log_tail_bytes: Bytes of the box-side log tail fetched per poll.
 
     Returns:
         `(final_val_loss, wall_time, logs)` — the trusted metrics from `result.json` (both are
-        `None` if the run crashed before `finish()` emitted it) and the combined stdout+stderr
-        for inspection. Never raises on a missing/malformed result: it still returns the logs.
+        `None` if the run crashed / timed out before `finish()` emitted it) and the recovered
+        combined stdout+stderr for inspection. Never raises on a missing/malformed/partial result:
+        it always returns the logs, and always tears the box down.
     """
     # GPU count -> torchrun --nproc_per_node. parse_gpu("H100:8") -> ("H100", 8);
     # "H100" -> ("H100", 1); None/"" -> (None, 0). A count of 0/None means a non-GPU
@@ -131,6 +167,9 @@ async def run_training_job(
     nproc_per_node = gpu_count if gpu_count and gpu_count > 0 else 1
 
     run_env: dict[str, str] = dict(env or {})
+    # PYTHONUNBUFFERED so the child's `print()` isn't block-buffered — otherwise the live tail /
+    # recovered log would lag far behind the run (defeating the whole streaming fix).
+    run_env["PYTHONUNBUFFERED"] = "1"
     if n_steps is not None:
         run_env["TRAIN_STEPS"] = str(n_steps)
 
@@ -140,6 +179,10 @@ async def run_training_job(
         f"--nproc_per_node={nproc_per_node}",
         "train.py",
     ]
+    # Wrap the entrypoint so the shell records torchrun's exit code to the sentinel AFTER it exits
+    # (the API gives no exit code for a detached job). `$?` is torchrun's status; because the sentinel
+    # appears only post-exit, `result.json` (on success) is already complete when the poll sees it.
+    inner = f"{shlex.join(argv)}; echo $? > {shlex.quote(RUN_STATUS_FILENAME)}"
 
     runtime = make_runtime(runtime_cfg)
     try:
@@ -150,7 +193,8 @@ async def run_training_job(
         await runtime.write(FROZEN_RUNNER_FILENAME, _frozen_runner_source())
 
         # Optional pre-run setup (e.g. install a C compiler for torch.compile). Runs BEFORE
-        # torchrun, so it's outside train.py's timer and doesn't pollute the measured wall-time.
+        # torchrun as a blocking `run` — it's short, outside train.py's timer, and buffering its
+        # output in the box is fine (it isn't the long phase we need streaming for).
         setup_logs = ""
         if setup_cmd:
             setup_res = await runtime.run(["sh", "-c", setup_cmd], run_env)
@@ -158,28 +202,72 @@ async def run_training_job(
                 f"[setup_cmd exit={setup_res.exit_code}]\n{setup_res.stdout}\n{setup_res.stderr}\n"
             )
 
-        result = await runtime.run(argv, run_env)
-        logs = setup_logs + "\n".join(p for p in (result.stdout, result.stderr) if p)
+        # Launch DETACHED: combined stdout+stderr stream to LOG_FILENAME in the box workspace and
+        # `run_background` returns immediately (no exit code, no liveness). We poll from the host.
+        await runtime.run_background(["sh", "-c", inner], run_env, LOG_FILENAME)
 
-        # PRIMARY / TRUSTED: read the frozen runner's result.json from the workdir. If the run
-        # crashed before finish() (file missing/unreadable) or wrote a malformed payload, fall
-        # back to (None, None) — never raise; we still return the full logs for inspection.
+        # Poll loop: watch for the sentinel, live-tail the growing log. Every remote call is bounded
+        # by `_POLL_CALL_TIMEOUT` so one hung call can't push the loop past its deadline.
+        deadline = time.perf_counter() + timeout if timeout is not None else None
+        exit_code: int | None = None
+        timed_out = False
+        while True:
+            try:
+                raw = await asyncio.wait_for(
+                    runtime.read(RUN_STATUS_FILENAME), _POLL_CALL_TIMEOUT
+                )
+                exit_code = int(raw.decode().strip())
+            except Exception:
+                # Sentinel absent / empty / half-written, or a flaky read → treat as "not done".
+                pass
+            else:
+                break  # torchrun exited; result.json (if the run succeeded) is already complete.
+            if deadline is not None and time.perf_counter() > deadline:
+                timed_out = True
+                break
+            # Live tail (best-effort): mirror the box-side log tail to a local file for the
+            # calibration script. Never let a tail failure wedge the loop.
+            try:
+                tail = await asyncio.wait_for(
+                    runtime.run(
+                        ["tail", "-c", str(log_tail_bytes), LOG_FILENAME], run_env
+                    ),
+                    _POLL_CALL_TIMEOUT,
+                )
+                if log_path is not None:
+                    Path(log_path).write_text(tail.stdout)
+            except Exception:
+                pass
+            await asyncio.sleep(poll_interval)
+
+        # RECOVERY — do this BEFORE stop(): once the box is torn down its log is gone (modal /
+        # prime / docker). Pull the full log first, then the trusted result.json.
+        try:
+            final_log = (await runtime.read(LOG_FILENAME)).decode(errors="replace")
+        except Exception:
+            final_log = ""
+
+        # PRIMARY / TRUSTED: the frozen runner's result.json. Missing/unreadable (crash or timeout
+        # before finish()) or malformed → (None, None); never raise.
         loss: float | None = None
         wall_time: float | None = None
         try:
-            raw = await runtime.read(RESULT_FILENAME)
-            loss, wall_time = _parse_result_json(raw)
+            raw_result = await runtime.read(RESULT_FILENAME)
+            loss, wall_time = _parse_result_json(raw_result)
         except Exception:
-            # result.json absent/unreadable (e.g. run crashed before finish()).
             loss, wall_time = None, None
 
-        # Best-effort secondary fallback: if the trusted file yielded nothing, salvage the
-        # legacy stdout markers for human-facing logs (NOT trusted for scoring, see above).
+        # Best-effort secondary fallback: salvage the legacy stdout markers from the recovered log
+        # (NOT trusted for scoring — see `_parse_metrics`).
         if loss is None and wall_time is None:
-            loss, wall_time = _parse_metrics(result.stdout)
+            loss, wall_time = _parse_metrics(final_log)
 
+        status = (
+            f"[run TIMEOUT after {timeout}s]" if timed_out else f"[run exit={exit_code}]"
+        )
+        logs = f"{setup_logs}{status}\n{final_log}"
         return loss, wall_time, logs
     finally:
-        # Tear down on every path — success, error, and cancellation. The GPU box is the
+        # Tear down on every path — success, crash, timeout, and error. The GPU box is the
         # costly resource; never leak it (mirrors the rollout's `finally`-driven teardown).
         await runtime.stop()
