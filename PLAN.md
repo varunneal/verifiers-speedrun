@@ -188,10 +188,13 @@ flag it, don't pretend to have closed it.)
 
 ## 3. The tracks (increasingly constrained)
 
-The brief describes a progression. **[DECISION] One Taskset, a `track` config flag**
-selecting the variant, rather than 2–3 separate packages — they share ~90% of the
-machinery (frozen runner, re-run `verify`, stats, data). Split into packages only if they
-diverge hard.
+The brief describes a progression. **[DECISION] One Taskset, a `track` config flag** selecting the
+variant, rather than 2–3 separate packages. **[DECISION] Track B is the superset; build it directly
+and Track A falls out as a subset.** Track B's frozen runner (frozen optimizer / init / base-LR +
+runner-injected LR multiplier) is the full machinery; **Track A is the same runner where the agent
+simply doesn't import the frozen optimizer module** — nothing extra to build, and none of "build the
+open track first, then bolt constraints on later." They share ~90% of the machinery (frozen runner,
+re-run `verify`, stats, data) *by construction*. Split into packages only if they diverge hard.
 
 **Hardware & reference numbers (config; current values are placeholders).** **[DECISION] Initial
 target = 1×H100** (8×H100 is a *later phase*). Reference times are hardware-dependent: baseline
@@ -206,7 +209,8 @@ baseline's 8-GPU assumptions (batch size, Muon all-gather) must be made to work 
 - Goal: minimum script wall-clock (§5) to reach the target val loss.
 - Submission: agent reports its N runs; `verify` spot-checks with one re-run, confirms mean
   loss < target (§6), scores mean wall-time.
-- This is the baseline environment and the first thing to get fully working.
+- **Track A = Track B's runner with the agent not importing the frozen optimizer** — open freedom
+  over the whole script. Built *as a subset of* Track B, not before it (§ build order above).
 
 ### Track B — "architecture research / LR-sensitivity" (the novel extension)
 
@@ -218,13 +222,28 @@ The interesting research contribution. Constrain the agent so it's *only* doing
 - The **base learning rate** (the per-parameter LRs in the baseline).
 - The **initialization scale** + weight-init scheme (co-tuned with LR — must be frozen
   too, or the LR-sensitivity measurement is confounded).
+- The **batch size / tokens-per-step** *and* the **# of steps** — together they *are* the fixed
+  compute budget. **[DECISION] Freeze both so "fixed # steps" is a coherent fixed *token* budget**
+  (fixed steps × fixed tokens/step = fixed tokens); if batch size floated, the step count would no
+  longer pin the budget (double the batch → 2× the compute at the same step count). Batch size is
+  also LR-coupled, so freezing it is doubly required for a clean LR-sensitivity measurement.
 
 **Allowed to touch:**
 - The **architecture** (depth/width, head dim, MLP ratio, norm placement, etc.).
-- **# steps**.
 - **[DECISION — tentative]** *maybe* the **cooldown fraction** (the one LR-schedule knob:
   schedule is steady-then-cooldown; cooldown fraction is the only exposed dial). Leaning
   toward exposing it, but not committed — start with it frozen, revisit.
+
+**Automatic param → optimizer assignment (frozen logic, not agent-configurable):**
+The frozen runner owns the mapping from parameters to optimizers. The rule is fixed:
+- All **2D parameters** → Muon.
+- All **other parameters** (1D biases, gains, embeddings, lm_head) → AdamW.
+
+The agent **cannot** change this assignment, declare additional optimizers, or alter the
+logic behind param groups. The agent defines the architecture; the frozen optimizer
+machinery introspects the resulting model's parameters by shape and assigns them
+automatically. This keeps the LR-sensitivity measurement clean — the architecture is the
+only variable.
 
 **The metric: area under an LR-sensitivity curve.** We sweep a **held-out set of LR
 multipliers** (not random — a fixed held-out grid), e.g.
@@ -233,11 +252,12 @@ across all parameters** (it multiplies the per-param LRs uniformly). We run the 
 architecture at each multiplier.
 
 - **x-axis:** LR multiplier (log-spaced).
-- **y-axis:** **[DECISION] final val loss at a fixed compute budget** (fixed # steps or
-  fixed wall-time), *not* time-to-target. Rationale: at bad LR multipliers the target may
-  never be reached, making time-to-target undefined/infinite and the AUC ill-posed. Final
-  loss at fixed budget is always well-defined. (Alternative considered: time-to-target —
-  cleaner story but breaks at the tails. Keep as a possible secondary metric.)
+- **y-axis:** **[DECISION] final val loss at a fixed # of steps** (= a fixed **token** budget, since
+  batch size is frozen — see the constraints above), *not* time-to-target and *not* fixed wall-time.
+  Rationale: fixed-tokens is deterministic and hardware-independent, and keeps validation-overhead +
+  hardware speed *out* of the y-value; at bad LR multipliers time-to-target is undefined/infinite
+  (the AUC ill-posed). (Fixed wall-time — rejected: drags validation cost + hardware speed into the
+  score. Time-to-target kept as a possible secondary metric.)
 - **Score:** integrate val loss over **log(LR multiplier)** → **AUC**. Lower AUC = better
   *and* more LR-robust architecture. This measures an architecture's sensitivity to /
   robustness against learning rate.
@@ -306,6 +326,12 @@ want intermediate val for comparability (uniform val overhead) or for the agent'
 runner can run it at a fixed cadence (e.g. every X = 250 steps). This is *not* a security
 mechanism anymore — re-run handles that — just a measurement/comparability choice. The current
 baseline's variable schedule (`125`, then `25`) moves into the runner.
+
+**torch.compile caching is left at its default (warm within a rollout).** Compilation runs inside
+the agent's script and is charged to the wall-clock budget (§11) like any other work; the Track B
+score is final val loss at a fixed step count (§3), which compile timing cannot move — so no
+per-run cache reset or timing normalization is used, and a fixed-architecture LR sweep reuses one
+compilation across its points.
 
 ---
 
@@ -472,9 +498,8 @@ host. The SSOT `run_training_job` is identical underneath.
   the loss test passes; Track B: −AUC or a normalized transform).
 - **`@group_reward`**: relative "fastest/best in group" across a task's rollouts — useful
   RL signal (already prototyped as `fastest_in_group`).
-- **`@stop`**: ends the rollout. Today a submission-count cap (`budget_exhausted`); the real
-  stop condition depends on the budget decision (§11) — e.g. GPU-hours exhausted → instant
-  session termination. Deferred.
+- **`@stop`**: ends the rollout when the wall-clock research budget `T` is exhausted — a single
+  timer from the agent's first turn (§11); `elapsed ≥ T` terminates the session.
 - **State** (`SpeedrunState`): per-rollout run records, best result, counts (and later,
   accumulated GPU-hours).
 
@@ -585,6 +610,11 @@ Rough ordering; each phase should leave the env runnable.
       we still bake into an image and push to GHCR/Docker Hub. (The Dockerfile can `snapshot_
       download` from HF at build time, or just `COPY` the **already-local** shards in — the data
       is downloaded locally, so the build is straightforward either way.)
+- **Pin by digest + preflight the image** (§11 "Image reference & preflight"). Reference the
+  published image by immutable **digest** from one committed source of truth
+  (`nanogpt_speedrun/image.py`), not a mutable tag, and **preflight** the materialized image once
+  per digest — torch / CUDA / numpy import, a `torch.compile` kernel build (the C-toolchain check),
+  data shards present — before trusting it for a run.
 - **Build the SSOT run path.** `run_training_job(code, runtime_cfg)` — `make_runtime` a fresh GPU
   box, run `torchrun` via a config-selected v1 `Runtime`, return `(loss, time, logs)` (§7).
   Replaces the bespoke `modal.Function.from_name` dispatch; this single path serves baseline,
@@ -609,16 +639,21 @@ over the agent's reported N (§2, §6); score = the artifact's mean wall-time. *
 the baseline's code passes `verify` and matches the Phase-0 reference time.** (Budget is *not*
 wired here — see Phase 5.)
 
-**Phase 3 — Track A polish + modular system prompt + cheap honesty checks.** Refactor
-`prompts.py` into swappable fragments + a composer (§9), including the rules-of-conduct fragment
-(§9-G2). Add the cheap static/AST honesty checks (frozen-symbol reassignment, val-path reads;
-§2). Rewards, group rewards, metrics, stop conditions; make `vf-eval` produce sensible traces.
-A complete open-speedrun env, honest by default with the boundary made legible.
+**Phase 3 — Track B core (the constrained superset).** Built first (§3): Track B's frozen runner is
+the full machinery, and Track A (Phase 4) is the same runner minus the frozen-optimizer import.
+Frozen optimizer/init/base-LR module the agent imports; automatic param→optimizer assignment
+(2D→Muon, else→AdamW) owned by the runner; runner-injected LR multiplier; the LR-multiplier **sweep
+driver** in the frozen runner and **AUC scoring** (final val loss at a fixed # steps over
+log-multiplier, §3); the `track` config flag. Decide cooldown-fraction exposure here. Enforcement
+(§4) is a later layer — the constraints are honor-system until Phase 4.
 
-**Phase 4 — Track B (constrained / LR-sweep).** Frozen optimizer/init/base-LR modules; the
-two-layer tamper check (static AST + the runtime attestation where the runner owns the
-optimizer step and asserts types/LRs, §4); LR-multiplier sweep driver in the frozen runner; AUC
-scoring; per-track prompt fragments + config flag. Decide cooldown-fraction exposure here.
+**Phase 4 — Track A + modular prompt + honesty/enforcement.** Track A is the same runner with the
+agent not importing the frozen optimizer (open speedrun) — honest by default, the boundary made
+legible. Refactor `prompts.py` into swappable fragments + a composer (§9), including the
+rules-of-conduct fragment (§9-G2). Add the cheap static/AST honesty checks (frozen-symbol
+reassignment, val-path reads; §2) and Track B's two-layer tamper check (static AST + the runtime
+attestation where the runner owns the optimizer step and asserts types/LRs, §4). Rewards, group
+rewards, metrics, stop conditions; make `vf-eval` produce sensible traces.
 
 **Phase 5 — Budget / metering (deferred; design undecided).** Pick the budget metric
 (GPU-hours leading candidate — see §11), meter usage across *all* `run` calls (sequential, §7),
@@ -663,17 +698,17 @@ produce real research wins in testing; we only confirm every piece works in isol
 
 ## 11. Open questions / [DECISION]s to revisit
 
-- **Budget — UNDECIDED, deferred (Phase 5); but the metric clarified.** Because runs are
-  **sequential** *and* the warm GPU box is held for the whole rollout (§7), **GPU-hours = rollout
-  wall-clock = total research time** — the three are *literally* the same quantity (the H100 meter
-  ticks for exactly the rollout's duration). So budget is cleanest framed as a single
-  **research-time clock**
-  ("you have ~T left"): intuitive to the agent, and the literal truth. It meters *all* `run`/
-  `verify` calls (not just submissions); **exhaustion instantly ends the session**. ($-cost is a
-  linear rescale of the same thing; "unbudgeted" stays an option.) Earlier drafts wrongly
-  assumed concurrent sandboxes to "spend faster" — there's no fan-out. Today's `max_submissions`
-  count is a placeholder. Still deferred (not needed for the env to function), but the prompt's
-  budget fragment (§9-E) should speak in this research-time framing.
+- **Budget — DECIDED: a single wall-clock research clock.** The warm GPU box is held for the whole
+  rollout (§7), so **GPU-time = rollout wall-clock = research time** — literally the same quantity
+  (the H100 meter ticks for exactly the rollout's duration). The budget is one **wall-clock deadline
+  `T`**: a single monotonic timer started at the agent's first turn (provisioning / image pull /
+  queue excluded, matching §5's "time the script, not the infrastructure"), running continuously.
+  **Everything the rollout does on the box spends from it** — bash, torch.compile, `run`, the
+  `submit` sweep, and the model's own thinking time (the box is held throughout). Exhaustion
+  (`elapsed ≥ T`) is the terminal `@stop` (§8). The agent sees the remaining budget on tool results
+  / a `status` tool and is told plainly it has ~T of research time. The clock is the *limit*, not
+  the scored quantity — the score is Track B's AUC (§3). ($-cost is a linear rescale; "unbudgeted"
+  stays an option.)
 - **Verification = re-run — DECIDED (§2):** never trust agent-emitted numbers; `verify` re-runs
   the submitted code on clean pinned hardware and measures loss+time itself. Stores only code
   (no checkpoints) — resolves the transient-machine storage problem (both modal/prime sandboxes
@@ -700,6 +735,15 @@ produce real research wins in testing; we only confirm every piece works in isol
   the 10GB never touches your laptop. **Escape hatch:** if we end up iterating on the dataset
   *often*, that's the trigger to do the small `ModalRuntime` Volume fork. Rejected alternative:
   runtime HF download — ~10GB per run + forces network on (kills clean-room).
+- **Image reference & preflight — DECIDED:** the training image is referenced by its **immutable
+  content digest** (`ghcr.io/<owner>/<name>@sha256:…`), not a mutable tag — a reused tag makes the
+  runtime serve stale materialized content. A human tag stays as a label. The digest lives in **one
+  committed source of truth** (`nanogpt_speedrun/image.py`) imported by every consumer (baseline
+  run, sweep, `verify`, the taskset), so there is no per-script drift. A **preflight** verifies the
+  materialized image once per digest — torch + CUDA + numpy import, `torch.compile` builds a kernel
+  end-to-end (the C-toolchain check, catchable CPU-side), data shards present — before a long GPU
+  run trusts it. `setup_cmd` is not used to supply a training dependency; a missing dependency is
+  fixed by a new image.
 - **Invocation & model contract — DECIDED (§2):** `train.py` is the torchrun entrypoint and
   `import frozen_runner` (`get_train_loader`/`timer`/`validate`/`finish`). Model forward =
   **`model(inputs) -> logits`**; `frozen_runner` owns the val CE so the agent never touches
@@ -710,8 +754,9 @@ produce real research wins in testing; we only confirm every piece works in isol
   subprocess host spawns boxes; **training iteration = the harness runs IN a GPU runtime
   (`harness.runtime` gpu spec — a supported v1 path), one warm rollout box**, no nesting / no
   creds in the agent's sandbox. Accepts idle-GPU (= the budget clock, §11) + harmless state-leak
-  (the host-side fresh-box gate catches any leak exploit). Nested spawn is the noted 8×H100
-  fallback.
+  (the host-side fresh-box gate catches any leak exploit). **v1 runs on the warm-box path** — the
+  agent iterates on the held box; the fresh `run_training_job` box is reserved for `verify`. Nested
+  spawn is the noted 8×H100 fallback.
 - **Hardware — DECIDED:** start **1×H100** (baseline ≈1 hr); 8×H100 is a later phase (≈10 min).
   `target_loss`/`baseline_time` are placeholders set from the Phase-0 e2e run; the baseline's
   8-GPU assumptions must be made to work at `world_size=1`. `n_steps` is a config hyperparam.
