@@ -7,8 +7,9 @@ an **AUC**. Design rationale lives in `PLAN.md`.
 Constraints: **Modal-only** · **warm GPU box per rollout** (the agent lives on it with full shell) ·
 **Track B first** (the superset; Track A = the same runner without the frozen-optimizer import) ·
 **wall-clock research budget** (one timer from the agent's first turn; PLAN §11) · **honor system**
-(enforcement deferred) · **score = the AUC the env computes on `submit`** · **~10-min baseline**
-(`TRAIN_STEPS` dials to 1 h).
+(enforcement deferred) · **score = the AUC the env computes on `submit`** · **`TRAIN_STEPS` = 1000**
+(~17-min 1×H100 baseline, ref loss 2.759) · **≤20-min per-run training cap** (honor system, excludes
+compile + val — modded-nanoGPT convention; PLAN §5).
 
 Gates: **code** (diff + unit tests, free) · **GPU** ($, a real Modal run — never without explicit go-ahead).
 

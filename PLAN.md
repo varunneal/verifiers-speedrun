@@ -196,12 +196,13 @@ simply doesn't import the frozen optimizer module** — nothing extra to build, 
 open track first, then bolt constraints on later." They share ~90% of the machinery (frozen runner,
 re-run `verify`, stats, data) *by construction*. Split into packages only if they diverge hard.
 
-**Hardware & reference numbers (config; current values are placeholders).** **[DECISION] Initial
-target = 1×H100** (8×H100 is a *later phase*). Reference times are hardware-dependent: baseline
-≈ **1 hr on 1×H100**, ≈ **10 min on 8×H100** — so `baseline_time` (today's `600` is wrong) and
-`target_loss` (today's `3.28`) are **placeholders**, set from the real Phase-0 e2e run (§10). The
-baseline's 8-GPU assumptions (batch size, Muon all-gather) must be made to work at `world_size=1`.
-**`n_steps` is a config hyperparam** — short runs make smoke-testing cheap (§10 testing).
+**Hardware & reference numbers (measured).** **[DECISION] Initial target = 1×H100** (8×H100 is a
+*later phase*). With `TRAIN_STEPS = 1000`, the 1×H100 baseline runs in **~17 min** and reaches **val
+loss 2.759** — the measured reference (§10). (`taskset.py`'s `target_loss=3.28` / `baseline_time=600`
+are stale placeholders on the dead pre-refactor path — Phase 5 deletes it — and the v1 score is the
+AUC (§3), so `baseline_time` isn't the scored quantity anyway.) The baseline's 8-GPU assumptions
+(batch size, Muon all-gather) work at `world_size=1`. **`TRAIN_STEPS` is a config hyperparam (=1000)** —
+short runs make smoke-testing cheap (§10 testing).
 
 ### Track A — "open speedrun" (the current rough draft, ≈ modded-nanoGPT)
 
@@ -762,9 +763,9 @@ produce real research wins in testing; we only confirm every piece works in isol
   (the host-side fresh-box gate catches any leak exploit). **v1 runs on the warm-box path** — the
   agent iterates on the held box; the fresh `run_training_job` box is reserved for `verify`. Nested
   spawn is the noted 8×H100 fallback.
-- **Hardware — DECIDED:** start **1×H100** (baseline ≈1 hr); 8×H100 is a later phase (≈10 min).
-  `target_loss`/`baseline_time` are placeholders set from the Phase-0 e2e run; the baseline's
-  8-GPU assumptions must be made to work at `world_size=1`. `n_steps` is a config hyperparam.
+- **Hardware — DECIDED:** start **1×H100** (`TRAIN_STEPS=1000` baseline ~17 min, val loss 2.759);
+  8×H100 is a later phase. `target_loss`/`baseline_time` in `taskset.py` are stale placeholders on the
+  dead pre-refactor path; the baseline's 8-GPU assumptions work at `world_size=1`. `TRAIN_STEPS`=1000.
 - **Code honesty — KNOWN GAP, layered superficial checks (§2):** re-run can't catch a cheat that
   reproduces — chiefly **non-causality / future-token leakage** (no clean fix; flag, don't
   guarantee). Plan: static/AST (Phase 3) → staged LLM judge (Phase 6) → prompt rules (§9-G2).
