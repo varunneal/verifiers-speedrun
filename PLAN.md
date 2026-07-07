@@ -252,8 +252,9 @@ across all parameters** (it multiplies the per-param LRs uniformly). We run the 
 architecture at each multiplier.
 
 - **x-axis:** LR multiplier (log-spaced).
-- **y-axis:** **[DECISION] final val loss at a fixed # of steps** (= a fixed **token** budget, since
-  batch size is frozen — see the constraints above), *not* time-to-target and *not* fixed wall-time.
+- **y-axis:** **[DECISION] final val loss at a fixed 1000 steps** (= a fixed **token** budget, since
+  batch size is frozen — see the constraints above; 1000 steps ≈ a 17-min 1×H100 baseline, §10), *not*
+  time-to-target and *not* fixed wall-time.
   Rationale: fixed-tokens is deterministic and hardware-independent, and keeps validation-overhead +
   hardware speed *out* of the y-value; at bad LR multipliers time-to-target is undefined/infinite
   (the AUC ill-posed). (Fixed wall-time — rejected: drags validation cost + hardware speed into the
@@ -306,32 +307,36 @@ the §2 honesty layers.)
 
 ## 5. Timing & validation cadence
 
-**[DECISION] Time the script, not the infrastructure.** The official wall-time is the frozen
-**runner's** measurement from **script-start to script-exit** — *excluding* sandbox
-provisioning, queueing, and image pull (which the runner hasn't started timing yet). It
-*includes* everything the script does: torch.compile, data loading, training, validation. So we
-don't penalize the researcher for provisioning latency, but we do count the real cost of the
-training program. Trustworthy because `verify` re-runs under *our* runner on **pinned hardware**
-(§2) — not the agent's `time.perf_counter`.
+**[DECISION] Time is a per-run *constraint*, not the score.** The score is loss-based (Track B AUC:
+final val loss at 1000 steps, §3) and time-independent — the linchpin that keeps compile/hardware
+timing out of the score. Time enters only as a **per-run admissibility constraint**: a submitted run
+must complete its **1000 steps in ≤ 20 minutes of *training time*** on the reference 1×H100. Because
+LR barely changes step cost, this is effectively an *architecture* constraint — an arch that can't do
+1000 steps in 20 min is inadmissible at every LR point. (Headroom: the baseline's true training time is
+≈14 min at 1000 steps, so 20 min allows a ~40%-more-expensive-per-step architecture.)
 
-**[DECISION] Score total script time of a run whose final model clears target — not
-time-to-target.** Total time + final loss are both produced by the runner on the clean re-run,
-so the score is fully un-fakeable. This matches §6 (mean wall-time, conditional on mean final
-loss < target) and is exactly modded-nanoGPT's structure. (Time-to-target is *now* technically
-feasible too — on a re-run our runner controls val cadence, so mid-run timestamps would be
-ours — but total-time is simpler and we default to it.)
+**[DECISION] Training time excludes torch.compile and validation — modded-nanoGPT's convention.** The
+20-min budget counts *only* the training steps: (a) **compile is excluded** by warming up kernels then
+resetting the model to its init *before* starting the clock (modded-nanoGPT `train_gpt.py` 2077→2105→
+2122); (b) **validation is excluded** by bracketing each val between `cuda.synchronize()` timestamps.
+The reference `train.py` already brackets out val; the warmup+reset (to exclude compile) is the one
+piece to add (Phase 2). Excluding compile is deliberate — it's a one-time fixed cost that doesn't help
+reach lower loss, so counting it would only penalize using `torch.compile`, which every serious run does.
 
-**Validation:** the frozen `validate()` runs at least at the end (the official loss). If we also
-want intermediate val for comparability (uniform val overhead) or for the agent's feedback, the
-runner can run it at a fixed cadence (e.g. every X = 250 steps). This is *not* a security
-mechanism anymore — re-run handles that — just a measurement/comparability choice. The current
-baseline's variable schedule (`125`, then `25`) moves into the runner.
+**[DECISION] Honor system for v1 — no dedicated timing runner.** The agent's own `train.py` measures and
+reports its training time (à la modded-nanoGPT's `train_time:` print); we *trust* it is ≤ 20 min rather
+than build a measurement/enforcement harness. `frozen_runner`'s import→finish `wall_time` stays an
+*informational* number (it includes compile + val), not the budgeted quantity. (Post-POC, a dedicated
+runner can measure/enforce the cap.)
 
-**torch.compile caching is left at its default (warm within a rollout).** Compilation runs inside
-the agent's script and is charged to the wall-clock budget (§11) like any other work; the Track B
-score is final val loss at a fixed step count (§3), which compile timing cannot move — so no
-per-run cache reset or timing normalization is used, and a fixed-architecture LR sweep reuses one
-compilation across its points.
+**Distinct from the rollout research clock (§11).** The 20-min cap bounds *one run*; the §11 wall-clock
+research budget bounds the *whole rollout* (all runs + iteration). Compile counts toward the rollout
+clock (real time on the held box) but *not* toward a run's 20-min training cap.
+
+**Validation cadence.** The frozen `validate()` runs at the fixed 1000th step (the scored loss) and at a
+runner-owned periodic cadence for the agent's feedback (moves out of `train.py` into the runner, Phase 2;
+the current baseline's variable `125`-then-`25` schedule goes with it). `torch.compile` caching is left
+warm within a rollout — a fixed-architecture LR sweep compiles once and reuses it across all LR points.
 
 ---
 
