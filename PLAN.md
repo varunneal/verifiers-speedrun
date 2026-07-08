@@ -252,11 +252,11 @@ the 2.759 reference.) The LR-sensitivity measurement stays clean because the fro
 (defs / hyperparameters / base LRs / init / budget) — not the assignment — is what's held fixed
 across the sweep.
 
-**The metric: area under an LR-sensitivity curve.** We sweep a **held-out set of LR
-multipliers** (not random — a fixed held-out grid), e.g.
-`{0.02, 0.05, 0.1, 0.5, 1, 2, 5, 10}×`. The multiplier scales **both Adam and Muon LRs
-across all parameters** (it multiplies the per-param LRs uniformly). We run the agent's
-architecture at each multiplier.
+**The metric: area under an LR-sensitivity curve.** We sweep a **held-out, fixed grid of LR
+multipliers** — finalized (Test 1) as **`{0.1, 0.5, 1, 2, 5, 10, 20}×`** (log-spaced, one order of
+magnitude each side of the calibrated 1×, with a 20× reach into the high tail where an unstable
+architecture diverges). The multiplier scales **both Adam and Muon LRs across all parameters**
+(it multiplies the per-param LRs uniformly). We run the agent's architecture at each multiplier.
 
 - **x-axis:** LR multiplier (log-spaced).
 - **y-axis:** **[DECISION] final val loss at a fixed 1000 steps** (= a fixed **token** budget, since
@@ -270,8 +270,8 @@ architecture at each multiplier.
   *and* more LR-robust architecture. This measures an architecture's sensitivity to /
   robustness against learning rate.
 
-**Track B submission** = the agent runs its architecture at every held-out LR multiplier (5–7
-points) and reports the full curve; `verify` **re-runs a sampled subset (~3 of the points)** —
+**Track B submission** = the agent runs its architecture at every held-out LR multiplier (the
+7-point grid) and reports the full curve; `verify` **re-runs a sampled subset (~3 of the points)** —
 the runner injects the multiplier — to spot-check the reported curve, plus the **static check**
 that the agent did not modify the frozen optimizer / init / base LR (see §4). No need to re-run
 the whole sweep.
@@ -728,7 +728,7 @@ produce real research wins in testing; we only confirm every piece works in isol
   re-run from code-defined init). Dropped: checkpoint storage, host weight-re-validation, step-0/
   trajectory anchors, HMAC signing.
 - **Re-run cost — DECIDED:** one spot-check re-run per submission (Track A); Track B re-runs ~3
-  of the 5–7 LR points. Stats run over the agent's reported N; the re-run gates honesty. Full-N
+  of the 7 LR points. Stats run over the agent's reported N; the re-run gates honesty. Full-N
   re-run kept as a stricter fallback only if cherry-picking proves a problem.
 - **Clean-room / network isolation — deferred, but cheap once data is in-image.** Dropped as a
   near-term blocker. Note: baking the dataset into the registry image (Phase 0) is what makes
@@ -781,13 +781,16 @@ produce real research wins in testing; we only confirm every piece works in isol
   as one config knob. Requires replacing the bespoke Modal-dispatch tool (Phase 0).
 - **Target val loss:** TBD — set once the baseline + frozen runner are stable and we can
   measure a real reference time.
-- **Track B y-axis:** committed to *final loss at fixed budget* over *time-to-target*
-  (tails are ill-posed) — but worth empirically sanity-checking once Track A works.
-- **Cooldown fraction in Track B:** expose as the one schedule knob, or freeze it? Start
-  frozen, revisit.
+- **Track B y-axis — RESOLVED (Test 1):** final loss at fixed 1000 steps produces a clean,
+  well-behaved curve (a shallow U, min at 2×, monotone tails, every grid point finite) — the
+  fixed-budget choice is empirically sound; time-to-target stays a possible secondary metric.
+- **Cooldown fraction in Track B — RESOLVED:** stays **frozen** for v1 (revisit post-POC). The
+  LR-robustness result is clean with it frozen; exposing it would confound the LR sweep.
 - **N (min runs per submission)** and the exact test (t-test vs the modded-nanoGPT
-  formula): pin down in Phase 2.
-- **LR-multiplier grid:** finalize the held-out values + spacing for Track B.
+  formula): the POC scores a single env-run sweep (trusted); agent-reported-N + spot-check is the
+  Phase-5 trust layer (`stats.py` already built).
+- **LR-multiplier grid — RESOLVED (Test 1):** `{0.1, 0.5, 1, 2, 5, 10, 20}×` (see §3). The
+  divergence clip (`ln(vocab)`) is never hit by the robust baseline — it's for unstable architectures.
 - **One package vs several:** start single-package with a `track` flag; split only on hard
   divergence.
 
