@@ -132,6 +132,156 @@ def _parse_metrics(stdout: str) -> tuple[float | None, float | None]:
     return loss, wall
 
 
+def _job_env(*, n_steps: int | None, lr_mult: float | None, env: dict | None) -> dict[str, str]:
+    """Build the training process env: PYTHONUNBUFFERED + optional TRAIN_STEPS / LR_MULT.
+
+    PYTHONUNBUFFERED so the child's `print()` isn't block-buffered (otherwise the live tail /
+    recovered log lags far behind the run). TRAIN_STEPS (from `n_steps`) and LR_MULT (from
+    `lr_mult`) take precedence over `env` — they are the RUNNER-controlled knobs (short smoke runs;
+    the Track B sweep multiplier the agent can't set).
+    """
+    run_env: dict[str, str] = dict(env or {})
+    run_env["PYTHONUNBUFFERED"] = "1"
+    if n_steps is not None:
+        run_env["TRAIN_STEPS"] = str(n_steps)
+    if lr_mult is not None:
+        run_env["LR_MULT"] = str(lr_mult)
+    return run_env
+
+
+async def _run_job_on_box(
+    runtime,
+    code: str,
+    *,
+    nproc_per_node: int,
+    n_steps: int | None = None,
+    lr_mult: float | None = None,
+    env: dict | None = None,
+    setup_cmd: str | None = None,
+    timeout: float | None = None,
+    poll_interval: float = 15.0,
+    log_path: str | Path | None = None,
+    log_tail_bytes: int = 65536,
+    workdir: str = "",
+) -> tuple[float | None, float | None, str]:
+    """Run ONE training job on an ALREADY-STARTED runtime; do NOT start/stop it.
+
+    This is the inner half of the SSOT: the CALLER owns the box lifecycle. `run_training_job` wraps
+    it on a FRESH box (``workdir=""``); `run_sweep` calls it N times on ONE WARM box, each point in
+    its own ``workdir`` subdir. All of a job's files — the agent's `train.py`, OUR trusted
+    `frozen_runner.py` / `frozen_optimizer.py`, and the emitted `train.log` / `result.json` /
+    `run_status` — live under ``workdir`` so sequential jobs on a warm box never read each other's
+    stale outputs. (The `/tmp` inductor cache is cwd-independent, so per-job subdirs still SHARE
+    compiled kernels — only the first sweep point pays torch.compile.)
+
+    Ships the frozen modules, launches torchrun DETACHED into the job's log, polls the sentinel +
+    live-tails, and on completion OR `timeout` recovers the full log and the trusted `result.json`
+    BEFORE returning. Never raises on a missing/malformed result — returns `(None, None, logs)`. See
+    `run_training_job` for the arg semantics (this shares them, plus `nproc_per_node`/`workdir`).
+    """
+    def _p(name: str) -> str:
+        """Path of `name` inside this job's workdir (the bare name at the box root when workdir='')."""
+        return f"{workdir}/{name}" if workdir else name
+
+    run_env = _job_env(n_steps=n_steps, lr_mult=lr_mult, env=env)
+
+    # Ship the agent's code as train.py AND our trusted frozen modules beside it, all under the
+    # job's workdir. The agent's `code` is ONLY ever train.py; the frozen modules are always OURS
+    # (the trust anchor, §2). `runtime.write` creates the parent dir (both modal + subprocess).
+    await runtime.write(_p("train.py"), code.encode())
+    await runtime.write(_p(FROZEN_RUNNER_FILENAME), _frozen_runner_source())
+    await runtime.write(_p(FROZEN_OPTIMIZER_FILENAME), _frozen_optimizer_source())
+
+    # Optional pre-run setup (e.g. install a C compiler for torch.compile). Runs BEFORE torchrun as
+    # a blocking `run` — short, outside train.py's timer, and buffering its output in the box is fine.
+    setup_logs = ""
+    if setup_cmd:
+        setup_res = await runtime.run(["sh", "-c", setup_cmd], run_env)
+        setup_logs = (
+            f"[setup_cmd exit={setup_res.exit_code}]\n{setup_res.stdout}\n{setup_res.stderr}\n"
+        )
+
+    argv = [
+        "torchrun",
+        "--standalone",
+        f"--nproc_per_node={nproc_per_node}",
+        "train.py",
+    ]
+    # `cd` into the job's workdir (when set) so torchrun's flat imports (frozen_runner /
+    # frozen_optimizer) resolve and its `result.json` / `run_status` land there. The trailing
+    # `echo $? > run_status` records torchrun's exit code AFTER it exits (the API gives no exit code
+    # for a detached job); because the sentinel appears only post-exit, `result.json` (on success)
+    # is already complete when the poll sees it. `&&` binds tighter than `;`, so `$?` is torchrun's.
+    cd = f"cd {shlex.quote(workdir)} && " if workdir else ""
+    inner = f"{cd}{shlex.join(argv)}; echo $? > {shlex.quote(RUN_STATUS_FILENAME)}"
+
+    # Launch DETACHED: combined stdout+stderr stream to the job's LOG_FILENAME and `run_background`
+    # returns immediately (no exit code, no liveness). We poll from the host.
+    await runtime.run_background(["sh", "-c", inner], run_env, _p(LOG_FILENAME))
+
+    # Poll loop: watch for the sentinel, live-tail the growing log. Every remote call is bounded by
+    # `_POLL_CALL_TIMEOUT` so one hung call can't push the loop past its deadline.
+    deadline = time.perf_counter() + timeout if timeout is not None else None
+    exit_code: int | None = None
+    timed_out = False
+    while True:
+        try:
+            raw = await asyncio.wait_for(
+                runtime.read(_p(RUN_STATUS_FILENAME)), _POLL_CALL_TIMEOUT
+            )
+            exit_code = int(raw.decode().strip())
+        except Exception:
+            # Sentinel absent / empty / half-written, or a flaky read → treat as "not done".
+            pass
+        else:
+            break  # torchrun exited; result.json (if the run succeeded) is already complete.
+        if deadline is not None and time.perf_counter() > deadline:
+            timed_out = True
+            break
+        # Live tail (best-effort): mirror the box-side log tail to a local file for the
+        # calibration / sweep script. Never let a tail failure wedge the loop.
+        try:
+            tail = await asyncio.wait_for(
+                runtime.run(
+                    ["tail", "-c", str(log_tail_bytes), _p(LOG_FILENAME)], run_env
+                ),
+                _POLL_CALL_TIMEOUT,
+            )
+            if log_path is not None:
+                Path(log_path).write_text(tail.stdout)
+        except Exception:
+            pass
+        await asyncio.sleep(poll_interval)
+
+    # RECOVERY — do this BEFORE the caller may stop() the box: once it is torn down its log is gone
+    # (modal / prime / docker). Pull the full log first, then the trusted result.json.
+    try:
+        final_log = (await runtime.read(_p(LOG_FILENAME))).decode(errors="replace")
+    except Exception:
+        final_log = ""
+
+    # PRIMARY / TRUSTED: the frozen runner's result.json. Missing/unreadable (crash or timeout
+    # before finish()) or malformed → (None, None); never raise.
+    loss: float | None = None
+    wall_time: float | None = None
+    try:
+        raw_result = await runtime.read(_p(RESULT_FILENAME))
+        loss, wall_time = _parse_result_json(raw_result)
+    except Exception:
+        loss, wall_time = None, None
+
+    # Best-effort secondary fallback: salvage the legacy stdout markers from the recovered log
+    # (NOT trusted for scoring — see `_parse_metrics`).
+    if loss is None and wall_time is None:
+        loss, wall_time = _parse_metrics(final_log)
+
+    status = (
+        f"[run TIMEOUT after {timeout}s]" if timed_out else f"[run exit={exit_code}]"
+    )
+    logs = f"{setup_logs}{status}\n{final_log}"
+    return loss, wall_time, logs
+
+
 async def run_training_job(
     code: str,
     runtime_cfg: RuntimeConfig,
@@ -145,13 +295,18 @@ async def run_training_job(
     log_path: str | Path | None = None,
     log_tail_bytes: int = 65536,
 ) -> tuple[float | None, float | None, str]:
-    """Provision a fresh GPU box, run `code` as `train.py` under torchrun, return its result.
+    """Provision a FRESH GPU box, run `code` as `train.py` under torchrun, return its result.
 
-    Ships OUR `frozen_runner.py` next to the agent's `train.py` (the trust anchor, §2), launches
-    torchrun **detached** to a log file, and polls that log + a completion sentinel from the host.
-    On completion OR the internal `timeout`, it recovers the FULL log and the trusted `result.json`
-    BEFORE tearing the box down — so a run that overruns or crashes still yields its partial logs
-    (and any partial data), which the old buffer-and-return-on-clean-exit path silently dropped.
+    The fresh-box SSOT path — used by the baseline e2e gate, the agent's `run` tool, and the
+    authoritative `verify` re-run. It provisions a clean box, delegates the whole write→launch→
+    poll→recover cycle to `_run_job_on_box` (at the box root, ``workdir=""``), and tears the box
+    down on every path. `run_sweep` is the sibling that keeps ONE box warm across N LR points.
+
+    Ships OUR `frozen_runner.py` (+ `frozen_optimizer.py`) next to the agent's `train.py` (the trust
+    anchor, §2), launches torchrun **detached**, and polls that log + a completion sentinel from the
+    host. On completion OR the internal `timeout`, it recovers the FULL log and the trusted
+    `result.json` BEFORE tearing the box down — so a run that overruns or crashes still yields its
+    partial logs (which the old buffer-and-return-on-clean-exit path silently dropped).
 
     Args:
         code: The full text of `train.py` to execute (the agent's script, or the baseline).
@@ -190,113 +345,106 @@ async def run_training_job(
     _, gpu_count = parse_gpu(getattr(runtime_cfg, "gpu", None))
     nproc_per_node = gpu_count if gpu_count and gpu_count > 0 else 1
 
-    run_env: dict[str, str] = dict(env or {})
-    # PYTHONUNBUFFERED so the child's `print()` isn't block-buffered — otherwise the live tail /
-    # recovered log would lag far behind the run (defeating the whole streaming fix).
-    run_env["PYTHONUNBUFFERED"] = "1"
-    if n_steps is not None:
-        run_env["TRAIN_STEPS"] = str(n_steps)
-    if lr_mult is not None:
-        run_env["LR_MULT"] = str(lr_mult)
-
-    argv = [
-        "torchrun",
-        "--standalone",
-        f"--nproc_per_node={nproc_per_node}",
-        "train.py",
-    ]
-    # Wrap the entrypoint so the shell records torchrun's exit code to the sentinel AFTER it exits
-    # (the API gives no exit code for a detached job). `$?` is torchrun's status; because the sentinel
-    # appears only post-exit, `result.json` (on success) is already complete when the poll sees it.
-    inner = f"{shlex.join(argv)}; echo $? > {shlex.quote(RUN_STATUS_FILENAME)}"
-
     runtime = make_runtime(runtime_cfg)
     try:
         await runtime.start()
-        # Ship the agent's code as train.py AND our trusted frozen_runner.py beside it. The
-        # agent's `code` is ONLY ever train.py; frozen_runner is always OURS (the trust anchor).
-        await runtime.write("train.py", code.encode())
-        await runtime.write(FROZEN_RUNNER_FILENAME, _frozen_runner_source())
-        # Track B's frozen optimizer/init/base-LR/budget — the reference train.py imports it, and
-        # it reads the `$LR_MULT` we inject above. Shipped ALWAYS (trusted, like frozen_runner).
-        await runtime.write(FROZEN_OPTIMIZER_FILENAME, _frozen_optimizer_source())
-
-        # Optional pre-run setup (e.g. install a C compiler for torch.compile). Runs BEFORE
-        # torchrun as a blocking `run` — it's short, outside train.py's timer, and buffering its
-        # output in the box is fine (it isn't the long phase we need streaming for).
-        setup_logs = ""
-        if setup_cmd:
-            setup_res = await runtime.run(["sh", "-c", setup_cmd], run_env)
-            setup_logs = (
-                f"[setup_cmd exit={setup_res.exit_code}]\n{setup_res.stdout}\n{setup_res.stderr}\n"
-            )
-
-        # Launch DETACHED: combined stdout+stderr stream to LOG_FILENAME in the box workspace and
-        # `run_background` returns immediately (no exit code, no liveness). We poll from the host.
-        await runtime.run_background(["sh", "-c", inner], run_env, LOG_FILENAME)
-
-        # Poll loop: watch for the sentinel, live-tail the growing log. Every remote call is bounded
-        # by `_POLL_CALL_TIMEOUT` so one hung call can't push the loop past its deadline.
-        deadline = time.perf_counter() + timeout if timeout is not None else None
-        exit_code: int | None = None
-        timed_out = False
-        while True:
-            try:
-                raw = await asyncio.wait_for(
-                    runtime.read(RUN_STATUS_FILENAME), _POLL_CALL_TIMEOUT
-                )
-                exit_code = int(raw.decode().strip())
-            except Exception:
-                # Sentinel absent / empty / half-written, or a flaky read → treat as "not done".
-                pass
-            else:
-                break  # torchrun exited; result.json (if the run succeeded) is already complete.
-            if deadline is not None and time.perf_counter() > deadline:
-                timed_out = True
-                break
-            # Live tail (best-effort): mirror the box-side log tail to a local file for the
-            # calibration script. Never let a tail failure wedge the loop.
-            try:
-                tail = await asyncio.wait_for(
-                    runtime.run(
-                        ["tail", "-c", str(log_tail_bytes), LOG_FILENAME], run_env
-                    ),
-                    _POLL_CALL_TIMEOUT,
-                )
-                if log_path is not None:
-                    Path(log_path).write_text(tail.stdout)
-            except Exception:
-                pass
-            await asyncio.sleep(poll_interval)
-
-        # RECOVERY — do this BEFORE stop(): once the box is torn down its log is gone (modal /
-        # prime / docker). Pull the full log first, then the trusted result.json.
-        try:
-            final_log = (await runtime.read(LOG_FILENAME)).decode(errors="replace")
-        except Exception:
-            final_log = ""
-
-        # PRIMARY / TRUSTED: the frozen runner's result.json. Missing/unreadable (crash or timeout
-        # before finish()) or malformed → (None, None); never raise.
-        loss: float | None = None
-        wall_time: float | None = None
-        try:
-            raw_result = await runtime.read(RESULT_FILENAME)
-            loss, wall_time = _parse_result_json(raw_result)
-        except Exception:
-            loss, wall_time = None, None
-
-        # Best-effort secondary fallback: salvage the legacy stdout markers from the recovered log
-        # (NOT trusted for scoring — see `_parse_metrics`).
-        if loss is None and wall_time is None:
-            loss, wall_time = _parse_metrics(final_log)
-
-        status = (
-            f"[run TIMEOUT after {timeout}s]" if timed_out else f"[run exit={exit_code}]"
+        return await _run_job_on_box(
+            runtime,
+            code,
+            nproc_per_node=nproc_per_node,
+            n_steps=n_steps,
+            lr_mult=lr_mult,
+            env=env,
+            setup_cmd=setup_cmd,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            log_path=log_path,
+            log_tail_bytes=log_tail_bytes,
+            workdir="",
         )
-        logs = f"{setup_logs}{status}\n{final_log}"
-        return loss, wall_time, logs
     finally:
         # Tear down on every path — success, crash, timeout, and error. The GPU box is the
         # costly resource; never leak it (mirrors the rollout's `finally`-driven teardown).
+        await runtime.stop()
+
+
+async def run_sweep(
+    code: str,
+    runtime_cfg: RuntimeConfig,
+    lr_mults: list[float],
+    *,
+    n_steps: int | None = None,
+    env: dict | None = None,
+    setup_cmd: str | None = None,
+    timeout: float | None = None,
+    poll_interval: float = 15.0,
+    log_dir: str | Path | None = None,
+    log_tail_bytes: int = 65536,
+    on_point=None,
+) -> list[tuple[float, float | None, float | None, str]]:
+    """Run `code` at each LR multiplier on ONE WARM box — the Track B sweep driver (PLAN §3, ROADMAP P3).
+
+    Provisions a SINGLE box and runs the agent's architecture once per LR multiplier, each point in
+    its own subdir. torch's on-disk inductor cache (`/tmp/torchinductor_*`, shared across processes
+    on the box and cwd-independent) amortizes torch.compile to ~ONCE per sweep — only the first
+    point compiles; the rest hit the cache. This is why we do NOT provision a fresh box per point
+    (that would pay N× provisioning + N× compile). The runner injects each point's `LR_MULT` (the
+    agent never sets it); `frozen_optimizer` reads it at import and bakes it into the base LRs.
+
+    Args:
+        lr_mults: the held-out LR-multiplier grid to sweep (e.g. [0.02, 0.05, 0.1, 0.5, 1, 2, 5, 10]).
+        n_steps / env / timeout / poll_interval / log_tail_bytes: as `run_training_job`, applied to
+            EVERY point (same fixed step budget across the sweep).
+        setup_cmd: optional one-time box setup (e.g. compiler install), run ONCE before the loop —
+            NOT per point.
+        log_dir: if set, point i live-tails to `<log_dir>/point_<i>.log` on the host.
+        on_point: optional callback `(i, lr_mult, loss, wall_time)` invoked after each point
+            completes — use it to persist results incrementally so a mid-sweep box failure doesn't
+            lose the points already run.
+
+    Returns:
+        A list of `(lr_mult, final_val_loss, wall_time, logs)` in the input order of `lr_mults`. A
+        point that diverged / crashed / timed out has `loss=None` (or NaN) — feed the `(mult, loss)`
+        pairs to `auc.auc_over_log_multiplier`, which clips such points to the divergence ceiling.
+    """
+    _, gpu_count = parse_gpu(getattr(runtime_cfg, "gpu", None))
+    nproc_per_node = gpu_count if gpu_count and gpu_count > 0 else 1
+
+    runtime = make_runtime(runtime_cfg)
+    results: list[tuple[float, float | None, float | None, str]] = []
+    try:
+        await runtime.start()
+
+        # One-time box setup (e.g. compiler install) BEFORE the loop — shared by every point (it is
+        # not part of any point's timer). Its output is folded into the first point's logs below.
+        setup_prefix = ""
+        if setup_cmd:
+            res = await runtime.run(
+                ["sh", "-c", setup_cmd], _job_env(n_steps=None, lr_mult=None, env=env)
+            )
+            setup_prefix = f"[setup_cmd exit={res.exit_code}]\n{res.stdout}\n{res.stderr}\n"
+
+        for i, mult in enumerate(lr_mults):
+            lp = f"{log_dir}/point_{i}.log" if log_dir is not None else None
+            loss, wall_time, logs = await _run_job_on_box(
+                runtime,
+                code,
+                nproc_per_node=nproc_per_node,
+                n_steps=n_steps,
+                lr_mult=mult,
+                env=env,
+                setup_cmd=None,  # setup ran once above, not per point
+                timeout=timeout,
+                poll_interval=poll_interval,
+                log_path=lp,
+                log_tail_bytes=log_tail_bytes,
+                workdir=f"point_{i}",
+            )
+            results.append((mult, loss, wall_time, (setup_prefix + logs) if i == 0 else logs))
+            if on_point is not None:
+                on_point(i, mult, loss, wall_time)
+        return results
+    finally:
+        # Always tear down the one warm box — success or mid-sweep failure. Points already run are
+        # in `results` (and were surfaced via `on_point`); nothing provisioned is leaked.
         await runtime.stop()
