@@ -123,22 +123,38 @@ def test_get_train_loader_uses_train_pattern(monkeypatch):
     assert "val" not in captured["pattern"]
 
 
-# ─── Result emission: result.json is valid JSON with two float keys ────────────
+# ─── Result emission: the enriched run record (PLAN §6) ────────────────────────
 
-def test_write_result_produces_valid_json(tmp_path):
+# The exact §6 schema `result.json` must carry (the ONLY thing `submit` parses).
+_RECORD_KEYS = {
+    "run_id", "lr_mult", "n_steps", "final_val_loss", "training_time",
+    "wall_time", "code_sha256", "started_at", "finished_at",
+}
+
+
+def test_write_result_produces_enriched_record(tmp_path):
     path = tmp_path / "result.json"
-    result = frozen_runner.write_result(3.2812, 123.456, path)
+    result = frozen_runner.write_result(
+        3.2812, 123.456, path,
+        training_time=100.0, run_id="abc123", lr_mult=2.0, n_steps=1000,
+        code_sha256="deadbeef",
+        started_at="2026-01-01T00:00:00+00:00", finished_at="2026-01-01T00:20:00+00:00",
+    )
+    # Trusted scalars + honor-system training_time + provenance all present in the returned dict.
+    assert result["final_val_loss"] == 3.2812
+    assert result["wall_time"] == 123.456
+    assert result["training_time"] == 100.0
+    assert result["run_id"] == "abc123"
+    assert result["lr_mult"] == 2.0
+    assert result["n_steps"] == 1000
+    assert result["code_sha256"] == "deadbeef"
 
-    # Returned dict.
-    assert result == {"final_val_loss": 3.2812, "wall_time": 123.456}
-
-    # On-disk file parses and has exactly the two float keys.
+    # On-disk file parses (json.load, not a scrape) and carries exactly the §6 schema.
     loaded = json.loads(path.read_text())
-    assert set(loaded.keys()) == {"final_val_loss", "wall_time"}
+    assert set(loaded.keys()) == _RECORD_KEYS
     assert isinstance(loaded["final_val_loss"], float)
     assert isinstance(loaded["wall_time"], float)
     assert loaded["final_val_loss"] == pytest.approx(3.2812)
-    assert loaded["wall_time"] == pytest.approx(123.456)
 
 
 def test_write_result_coerces_to_float(tmp_path):
@@ -152,12 +168,81 @@ def test_write_result_coerces_to_float(tmp_path):
     assert isinstance(loaded["wall_time"], float)
 
 
-def test_emit_result_writes_file_and_prints(tmp_path, capsys):
-    # emit_result = write_result + legacy stdout markers (belt-and-suspenders / human logs).
+def test_build_result_defaults_from_injected_env(monkeypatch):
+    # The runner-injected fields (which the tool sets, not the agent) default from the env.
+    monkeypatch.setenv("RUN_ID", "r-42")
+    monkeypatch.setenv("LR_MULT", "5.0")
+    monkeypatch.setenv("TRAIN_STEPS", "200")
+    monkeypatch.setenv("CODE_SHA256", "cafe")
+    r = frozen_runner.build_result(2.5, 300.0, training_time=250.0)
+    assert (r["run_id"], r["lr_mult"], r["n_steps"], r["code_sha256"]) == ("r-42", 5.0, 200, "cafe")
+    assert (r["final_val_loss"], r["wall_time"], r["training_time"]) == (2.5, 300.0, 250.0)
+    assert r["started_at"] and r["finished_at"]  # ISO timestamps present
+
+
+def test_build_result_falls_back_without_env(monkeypatch):
+    for k in ("RUN_ID", "LR_MULT", "TRAIN_STEPS", "CODE_SHA256"):
+        monkeypatch.delenv(k, raising=False)
+    r = frozen_runner.build_result(1.0, 2.0)
+    assert r["run_id"] == ""            # no RUN_ID injected → empty
+    assert r["lr_mult"] == 1.0          # LR_MULT default = the 1× point
+    assert r["n_steps"] == 1000         # TRAIN_STEPS default
+    assert r["training_time"] is None   # not passed → null
+    assert isinstance(r["code_sha256"], str)  # falls back to hashing the entrypoint (best-effort)
+
+
+def test_emit_result_writes_record_and_prints(tmp_path, capsys):
+    # emit_result = write_result (enriched record) + legacy stdout markers (belt-and-suspenders).
     path = tmp_path / "result.json"
-    frozen_runner.emit_result(3.2812, 123.456, path)
+    frozen_runner.emit_result(3.2812, 123.456, path, training_time=100.0,
+                              run_id="x", lr_mult=1.0, n_steps=1000, code_sha256="h")
     out = capsys.readouterr().out
     assert "FINAL_VAL_LOSS:3.2812" in out
     assert "WALL_TIME:123.456" in out
     loaded = json.loads(path.read_text())
-    assert loaded == {"final_val_loss": 3.2812, "wall_time": 123.456}
+    assert set(loaded.keys()) == _RECORD_KEYS
+    assert loaded["final_val_loss"] == 3.2812 and loaded["wall_time"] == 123.456
+    assert loaded["training_time"] == 100.0 and loaded["run_id"] == "x"
+
+
+# ─── Human log lines: runner format + robust curve parse (PLAN §6) ─────────────
+
+def test_log_val_strict_format(capsys):
+    # training_time is SECONDS → logged as integer milliseconds; val_loss to 4 dp.
+    line = frozen_runner.log_val(125, 1000, 3.49409, 12.0)
+    assert line == "step:125/1000 val_loss:3.4941 train_time:12000ms"
+    assert frozen_runner.log_val(1000, 1000, 2.7606, 865.0) == \
+        "step:1000/1000 val_loss:2.7606 train_time:865000ms"
+    assert "step:125/1000 val_loss:3.4941 train_time:12000ms" in capsys.readouterr().out
+
+
+def test_log_val_line_is_distinct_from_agent_noise():
+    # The strict format keeps runner lines separable from the agent's free-form prints (PLAN §6):
+    # a future reader picks val lines out by this shape and ignores everything else. We assert the
+    # shape here rather than ship a parser the env doesn't yet consume.
+    line = frozen_runner.log_val(500, 1000, 2.9410, 400.0)
+    assert line.startswith("step:500/1000 val_loss:") and line.endswith("ms")
+    for noise in ("train_loss: 3.51", "[dbg] grad_norm=1.23", "UserWarning: torchy", "FINAL_VAL_LOSS:2.76"):
+        assert not noise.startswith("step:")  # agent/footer lines don't collide with the val shape
+
+
+# ─── Self-print header: self-contained log, gated OFF in tests ─────────────────
+
+def test_emit_source_header_is_self_contained(tmp_path, capsys):
+    script = tmp_path / "train.py"
+    script.write_text("print('hello from the script')\n# the whole source\n")
+    header = frozen_runner.emit_source_header(str(script))
+    assert "print('hello from the script')" in header
+    assert "=" * 80 in header  # source / body separator
+    assert "print('hello from the script')" in capsys.readouterr().out
+
+
+def test_emit_source_header_missing_file_degrades(capsys):
+    header = frozen_runner.emit_source_header("/nonexistent/train.py")
+    assert "source unavailable" in header  # best-effort — never raises
+
+
+def test_source_header_gated_off_under_pytest():
+    # Under pytest (entrypoint isn't train.py, no RUN_ID injected), the import-time self-print is OFF
+    # — so importing frozen_runner in a test never dumps a script's source into the test output.
+    assert frozen_runner._should_emit_source_header() is False

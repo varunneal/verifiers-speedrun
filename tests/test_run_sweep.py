@@ -323,4 +323,4 @@ def test_sweep_log_dir_live_tail(monkeypatch, tmp_path):
     for argv in fake.tail_calls:
         assert argv[0] == "tail"
     tailed = {argv[-1] for argv in fake.tail_calls}
-    assert tailed == {"point_0/train.log", "point_1/train.log"}
+    assert tailed == {f"point_0/{LOG_FILENAME}", f"point_1/{LOG_FILENAME}"}

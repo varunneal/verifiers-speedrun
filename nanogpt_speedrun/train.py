@@ -270,7 +270,8 @@ for step in range(TRAIN_STEPS + 1):
         training_time += time.perf_counter() - t0
         val_loss = frozen_runner.validate(model, device=device, world_size=world_size)
         if is_main:
-            print(f"step:{step}/{TRAIN_STEPS} val_loss:{val_loss:.5f} time:{training_time:.3f}s")
+            # Runner-owned log line (strict format; PLAN §6) — the agent formats nothing.
+            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)
         dist.barrier()
         t0 = time.perf_counter()
 
@@ -303,8 +304,9 @@ for step in range(TRAIN_STEPS + 1):
         opt.step()
     model.zero_grad(set_to_none=True)
 
-# "I'm done; score this model." All ranks call finish (validate runs a collective all_reduce);
-# it stops the official clock and, on rank 0, emits result.json + legacy FINAL_VAL_LOSS/WALL_TIME.
-frozen_runner.finish(model, device=device, world_size=world_size, rank=rank)
+# "I'm done; score this model." All ranks call finish (validate runs a collective all_reduce); it
+# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).
+# `training_time` (the honor-system §5 quantity) is handed in so the record carries it (PLAN §6).
+frozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)
 
 dist.destroy_process_group()

@@ -368,6 +368,68 @@ losses + times; `verify` does **one** spot-check re-run to confirm they're hones
 The agent's end goal: a script whose mean loss clears the target in the least mean wall-time.
 The baseline script is the reference.
 
+### Run records & the submission bundle — the concrete substrate **[DECISION, v1]**
+
+§3 says the Track-B agent "reports the full curve" — this is what that physically is. **Every
+scoreable run produces a run record, emitted by the frozen runner — never formatted by the
+agent.** The agent's own stdout/prints stay free-form and ignored (§2 "lenient validation"); the
+official record is what the runner writes into a per-run directory:
+
+```
+runs/<run_id>/
+├── log.txt        # self-contained human log: the script's OWN SOURCE first (self-printed at
+│                  #   import, modded-nanoGPT style), then `step:N/1000 val_loss:X.XXXX train_time:SSSSms`
+└── result.json    # the machine record — the ONLY thing `submit` parses (json.load, not prose)
+```
+
+`result.json` fields (runner-written): `run_id`, `lr_mult` (**runner-injected** — never agent-set,
+§4), `n_steps`, `final_val_loss`, `training_time` (the §5 honor-system quantity), `wall_time`,
+`code_sha256` (hash of the shipped `train.py`, injected by the tool like `$LR_MULT`), timestamps.
+`log.txt` is for the agent's (and our) eyes; `result.json` is for the machine — parsing is
+`json.load`, not regex over agent prose. The env owns the format because the runner owns the file;
+nothing is asked of the agent's formatting, so prompt ergonomics reduce to "iterate however you
+like; submit run ids." Because `log.txt` leads with the script's own source, **each log is a
+complete, re-runnable record** — the code is *inside* the bundle ("you submit logs, not code"),
+which is exactly what lets the hardening-ladder `verify` re-run what a log documents.
+
+**Ledger, not files [DECISION].** Because `run`/`sweep` are env tools, the env sees each
+`result.json` at tool-return time and records it into env-side state (`SpeedrunState`) keyed by
+`run_id`. **A submission = `submit(run_ids)`** — one run id per grid multiplier — and the env
+scores from its own ledger rather than re-reading files off the box at submit time. Same UX as
+"point at a handful of logs," but the record was captured when the run happened, so post-hoc
+log editing isn't a vector. Corollary: runs the agent launches by hand via bash produce **no**
+ledger entry and are not submittable — also forced by the contract that `$LR_MULT` is
+runner-injected (§4), which only the tool path guarantees.
+
+**Cheap validity checks at `submit`** (legibility, not anti-cheat — §2 philosophy). The bundle
+must: (a) cover the **full grid**, exactly one record per multiplier; (b) be **code-consistent** —
+every record carries the same `code_sha256` (the code is intrinsic to the bundle: each `log.txt`
+self-prints its own source, so there is no separate submitted file to re-hash — you submit logs,
+not code; this catches the biggest *unintentional* cheat, a curve stitched from runs of different
+architectures); (c) have
+`n_steps = 1000` and `training_time ≤` the 20-min cap (honor numbers, but checked for presence and
+sanity); (d) parse — a missing/NaN/diverged point scores at the `ln(vocab)` clip (§3). Failing
+(a)/(b) rejects the submission as **malformed** (resubmittable), distinct from a low score.
+
+**Trust — v1 is honor system.** The runner runs on the warm box the agent shells (§7), so the
+agent *could* tamper with the runner or forge a record before the tool returns; v1 trusts that it
+doesn't, exactly like the 20-min cap (§5). Residual cherry-picking (run one multiplier many times,
+submit the best) is the known §2 residual; at measured σ ≈ 0.001–0.002 (Test 1) the gain is
+negligible, and the N-run stats layer above is the real fix, later.
+
+**Hardening ladder (post-POC sketch — replaces "raw logfiles I promise are real"):**
+1. **Spot-check re-run** (already the §2/§3 plan): `verify` re-runs ~3 sampled grid points of the
+   submitted code on a fresh host-spawned box and **nullifies-or-keeps** the bundle. The bundle is
+   what makes this sharp — it hands `verify` exact per-point claimed numbers to check against.
+2. **Signed records:** the runner HMACs `result.json`; `submit` verifies signatures. Honest note:
+   on the warm box the agent owns the machine, so a box-resident signing key is theater — signing
+   only adds trust when the record is produced *out of the agent's reach*. The env-side ledger
+   already achieves this for tool-mediated runs; true signing earns its keep for runs on hardware
+   the env doesn't mediate (e.g. a future Prime path or agent-managed boxes). Complementary to
+   (1), not a substitute — re-run stays the trust anchor. (The §2 "dropped HMAC" decision was
+   about *checkpoint* signing under re-run verification; this is *result-record* signing under
+   bundle submission — a different, much smaller subsystem.)
+
 ---
 
 ## 7. Infrastructure: Modal + Prime
@@ -730,6 +792,12 @@ produce real research wins in testing; we only confirm every piece works in isol
 - **Re-run cost — DECIDED:** one spot-check re-run per submission (Track A); Track B re-runs ~3
   of the 7 LR points. Stats run over the agent's reported N; the re-run gates honesty. Full-N
   re-run kept as a stricter fallback only if cherry-picking proves a problem.
+- **Submission mechanics — DECIDED (v1, §6):** runner-emitted **run records** + env-side ledger +
+  honor system. Every tool-launched run writes `runs/<run_id>/{log.txt, result.json}` (the runner
+  formats; the agent formats nothing); the env ledgers `result.json` at tool-return;
+  `submit(run_ids)` = one record per grid point → validity checks (full grid, code-hash
+  consistency, cap sanity, divergence→`ln(vocab)` clip) → AUC. Hardening later: spot-check re-run
+  (~3 points), then signed records where the env doesn't mediate the run.
 - **Clean-room / network isolation — deferred, but cheap once data is in-image.** Dropped as a
   near-term blocker. Note: baking the dataset into the registry image (Phase 0) is what makes
   `network_access=False` *possible* (you can't block network while downloading data at runtime) —

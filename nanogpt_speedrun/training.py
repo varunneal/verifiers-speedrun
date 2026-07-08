@@ -20,9 +20,11 @@ run we read THAT file (not agent-printed stdout) to obtain the official score.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shlex
 import time
+import uuid
 from importlib import resources
 from pathlib import Path
 
@@ -47,10 +49,12 @@ FROZEN_RUNNER_FILENAME = "frozen_runner.py"
 FROZEN_OPTIMIZER_FILENAME = "frozen_optimizer.py"
 
 # The combined stdout+stderr log the DETACHED training process streams to, in the box workspace.
-# We launch training via ``run_background(..., LOG_FILENAME)`` and poll THIS file from the host so
-# that partial output survives a timeout/crash — ``runtime.run()`` would instead buffer everything
-# in the box and hand back nothing on a non-clean exit (the bug this fix closes).
-LOG_FILENAME = "train.log"
+# This IS the run's `log.txt` (PLAN §6): the self-printed source header, the runner's strict step
+# lines, and any agent free-form prints, in one self-contained human record. We launch training via
+# ``run_background(..., LOG_FILENAME)`` and poll THIS file from the host so that partial output
+# survives a timeout/crash — ``runtime.run()`` would instead buffer everything in the box and hand
+# back nothing on a non-clean exit (the bug this fix closes).
+LOG_FILENAME = "log.txt"
 
 # Completion sentinel: the launch wrapper writes torchrun's exit code here AFTER it exits. Because
 # the API gives no exit code / liveness for a detached job, the appearance of this file is how the
@@ -132,13 +136,16 @@ def _parse_metrics(stdout: str) -> tuple[float | None, float | None]:
     return loss, wall
 
 
-def _job_env(*, n_steps: int | None, lr_mult: float | None, env: dict | None) -> dict[str, str]:
-    """Build the training process env: PYTHONUNBUFFERED + optional TRAIN_STEPS / LR_MULT.
+def _job_env(*, n_steps: int | None, lr_mult: float | None, env: dict | None,
+             code_sha256: str | None = None, run_id: str | None = None) -> dict[str, str]:
+    """Build the training process env: PYTHONUNBUFFERED + optional TRAIN_STEPS / LR_MULT / record ids.
 
     PYTHONUNBUFFERED so the child's `print()` isn't block-buffered (otherwise the live tail /
     recovered log lags far behind the run). TRAIN_STEPS (from `n_steps`) and LR_MULT (from
     `lr_mult`) take precedence over `env` — they are the RUNNER-controlled knobs (short smoke runs;
-    the Track B sweep multiplier the agent can't set).
+    the Track B sweep multiplier the agent can't set). CODE_SHA256 / RUN_ID are the record-provenance
+    the frozen runner bakes into ``result.json`` (PLAN §6) — computed by the tool, not the agent, so
+    the run record's code identity comes from what WE shipped (like LR_MULT, the agent can't set it).
     """
     run_env: dict[str, str] = dict(env or {})
     run_env["PYTHONUNBUFFERED"] = "1"
@@ -146,6 +153,10 @@ def _job_env(*, n_steps: int | None, lr_mult: float | None, env: dict | None) ->
         run_env["TRAIN_STEPS"] = str(n_steps)
     if lr_mult is not None:
         run_env["LR_MULT"] = str(lr_mult)
+    if code_sha256 is not None:
+        run_env["CODE_SHA256"] = code_sha256
+    if run_id is not None:
+        run_env["RUN_ID"] = run_id
     return run_env
 
 
@@ -162,6 +173,7 @@ async def _run_job_on_box(
     poll_interval: float = 15.0,
     log_path: str | Path | None = None,
     log_tail_bytes: int = 65536,
+    run_id: str | None = None,
     workdir: str = "",
 ) -> tuple[float | None, float | None, str]:
     """Run ONE training job on an ALREADY-STARTED runtime; do NOT start/stop it.
@@ -183,7 +195,13 @@ async def _run_job_on_box(
         """Path of `name` inside this job's workdir (the bare name at the box root when workdir='')."""
         return f"{workdir}/{name}" if workdir else name
 
-    run_env = _job_env(n_steps=n_steps, lr_mult=lr_mult, env=env)
+    # Record provenance (PLAN §6): the run record's code identity is the sha256 of the code WE
+    # shipped (re-derived host-side, not trusted off the box), plus a unique run id (the ledger key).
+    # Both are injected into the env the frozen runner reads at `finish()` — the agent never sets them.
+    code_sha256 = hashlib.sha256(code.encode()).hexdigest()
+    run_id = run_id or uuid.uuid4().hex[:12]
+    run_env = _job_env(n_steps=n_steps, lr_mult=lr_mult, env=env,
+                       code_sha256=code_sha256, run_id=run_id)
 
     # Ship the agent's code as train.py AND our trusted frozen modules beside it, all under the
     # job's workdir. The agent's `code` is ONLY ever train.py; the frozen modules are always OURS

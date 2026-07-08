@@ -22,8 +22,12 @@ Design invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import torch
@@ -35,6 +39,12 @@ import torch.distributed as dist
 # frozen_runner near the top, this brackets essentially the entire script (compile +
 # training + validation), matching PLAN §5. `finish()` reads it to stop the clock.
 t0 = time.perf_counter()
+# Wall-clock epoch at import (for the result.json `started_at` timestamp — `t0` is monotonic and
+# not convertible to a calendar time). `finished_at` is stamped at `finish()`.
+_started_epoch = time.time()
+# torchrun sets RANK in the env before `dist.init_process_group`, so this is readable at import —
+# used to gate the rank-0-only self-print header below without needing a live process group.
+_RANK = int(os.environ.get("RANK", "0"))
 
 # ─── Contract constants (must match the reference trajectory in train.py) ──────
 VOCAB_SIZE = 4096
@@ -234,29 +244,134 @@ def validate(model, *, device, world_size: int) -> float:
     return val_loss
 
 
-# ─── Result emission (the trusted machine-readable score) ──────────────────────
+# ─── Human log line (runner-formatted; PLAN §6) ────────────────────────────────
+# The log is the submission substrate: a self-contained, human-readable record whose STRUCTURED
+# lines the runner owns (the agent formats nothing). The agent's own free-form prints interleave
+# and are harmless — the authoritative numbers live in `result.json`, never in a scrape of the log.
+
+
+def log_val(step: int, total_steps: int, val_loss: float, training_time: float) -> str:
+    """Print ONE runner-formatted validation line (modded-nanoGPT style) and return it.
+
+    Format: ``step:{step}/{total} val_loss:{loss:.4f} train_time:{ms}ms`` — a strict, distinctive
+    signature so it stays cleanly separable from the agent's own free-form prints (a future log
+    reader can pick these lines out and ignore everything else). `training_time` is in SECONDS (the
+    §5 honor-system quantity); logged as integer milliseconds. Feedback only — the scored numbers
+    come from `result.json`, never from parsing this line.
+    """
+    line = (
+        f"step:{step}/{total_steps} "
+        f"val_loss:{val_loss:.4f} "
+        f"train_time:{int(round(training_time * 1000))}ms"
+    )
+    print(line)
+    return line
+
+
+def emit_source_header(path: str | None = None) -> str:
+    """Print the training script's own source as the HEAD of the log (modded-nanoGPT style).
+
+    Makes each log SELF-CONTAINED (PLAN §6: "you submit logs; the logs contain the code"): the exact
+    code that produced the run is the first thing in the log, so a future `verify` can re-run exactly
+    what the log documents. Reads `path` (default the torchrun entrypoint ``sys.argv[0]``), prints it
+    followed by a ``=``-line separator, and returns what it printed. Best-effort — unreadable source
+    degrades to a short note rather than raising.
+    """
+    src_path = path or (sys.argv[0] if sys.argv else "")
+    try:
+        source = Path(src_path).read_text()
+    except Exception:
+        source = f"# <source unavailable: {src_path!r}>\n"
+    header = f"{source}\n{'=' * 80}\n"
+    print(header, end="")
+    return header
+
+
+def _should_emit_source_header() -> bool:
+    """Self-print the source only for REAL tool-launched runs — rank 0, `RUN_ID` injected by the
+    tool, and the entrypoint actually named `train.py`. The `train.py` name check keeps the header
+    from firing (and printing pytest's own source) when this module is merely imported in a test."""
+    try:
+        return (
+            _RANK == 0
+            and bool(os.environ.get("RUN_ID"))
+            and Path(sys.argv[0]).name == "train.py"
+        )
+    except Exception:
+        return False
+
+
+# ─── Result emission (the trusted machine-readable record; PLAN §6) ────────────
+
+def _iso(epoch: float) -> str:
+    """UTC ISO-8601 timestamp for an epoch seconds value."""
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _hash_entrypoint() -> str:
+    """SHA-256 of the entrypoint source — the fallback `code_sha256` when the tool didn't inject
+    one (e.g. a bash-launched run). Tool-injected `CODE_SHA256` is authoritative; this keeps the
+    record well-formed regardless. Best-effort → "" if the source can't be read."""
+    try:
+        return hashlib.sha256(Path(sys.argv[0]).read_bytes()).hexdigest()
+    except Exception:
+        return ""
+
+
+def build_result(final_val_loss: float, wall_time: float, *, training_time: float | None = None,
+                 run_id: str | None = None, lr_mult: float | None = None,
+                 n_steps: int | None = None, code_sha256: str | None = None,
+                 started_at: str | None = None, finished_at: str | None = None) -> dict:
+    """Assemble the enriched run record (PLAN §6).
+
+    Runner-injected fields default from the env the SSOT set (`RUN_ID`, `LR_MULT`, `TRAIN_STEPS`,
+    `CODE_SHA256`) so the agent formats nothing; explicit args override (tests / callers).
+    `code_sha256` falls back to hashing the entrypoint when the tool didn't inject it. `final_val_loss`
+    and `wall_time` are the runner-MEASURED (trusted) scalars; `training_time` is the agent-reported
+    §5 honor-system quantity. Pure (no cuda/dist) → unit-testable.
+    """
+    if run_id is None:
+        run_id = os.environ.get("RUN_ID", "")
+    if lr_mult is None:
+        lr_mult = float(os.environ.get("LR_MULT", "1.0"))
+    if n_steps is None:
+        n_steps = int(os.environ.get("TRAIN_STEPS", "1000"))
+    if code_sha256 is None:
+        code_sha256 = os.environ.get("CODE_SHA256") or _hash_entrypoint()
+    return {
+        "run_id": run_id,
+        "lr_mult": float(lr_mult),
+        "n_steps": int(n_steps),
+        "final_val_loss": float(final_val_loss),
+        "training_time": (None if training_time is None else float(training_time)),
+        "wall_time": float(wall_time),
+        "code_sha256": code_sha256,
+        "started_at": started_at or _iso(_started_epoch),
+        "finished_at": finished_at or _iso(time.time()),
+    }
+
 
 def write_result(final_val_loss: float, wall_time: float,
-                 path: str | Path = RESULT_FILENAME) -> dict:
-    """Write the trusted ``result.json`` and return the dict written.
+                 path: str | Path = RESULT_FILENAME, **fields) -> dict:
+    """Write the trusted, enriched ``result.json`` (PLAN §6) and return the dict written.
 
-    This file — ``{"final_val_loss": <float>, "wall_time": <float>}`` in the CWD — is the trusted
-    emission that REPLACES stdout parsing in P1.c's SSOT. Pure I/O (no cuda/dist) → unit-testable.
+    The record is what `submit` parses (`json.load`, never a stdout scrape). `**fields`
+    (training_time / run_id / lr_mult / n_steps / code_sha256 / timestamps) pass through to
+    `build_result`, which defaults the runner-injected fields from env. Pure I/O → unit-testable.
     """
-    result = {"final_val_loss": float(final_val_loss), "wall_time": float(wall_time)}
+    result = build_result(final_val_loss, wall_time, **fields)
     Path(path).write_text(json.dumps(result))
     return result
 
 
 def emit_result(final_val_loss: float, wall_time: float,
-                path: str | Path = RESULT_FILENAME) -> dict:
-    """Emit the official result: the trusted ``result.json`` PLUS legacy stdout lines.
+                path: str | Path = RESULT_FILENAME, **fields) -> dict:
+    """Emit the official record: the trusted ``result.json`` PLUS legacy stdout markers.
 
-    ``result.json`` is what the SSOT trusts (P1.c). The ``FINAL_VAL_LOSS:`` / ``WALL_TIME:`` prints
-    are belt-and-suspenders for human logs and the legacy stdout scraper — keep the exact marker
-    format the reference baseline used.
+    ``result.json`` is what the SSOT trusts. The ``FINAL_VAL_LOSS:`` / ``WALL_TIME:`` prints are
+    belt-and-suspenders for human logs and the legacy stdout scraper (keep the exact marker format).
     """
-    result = write_result(final_val_loss, wall_time, path)
+    result = write_result(final_val_loss, wall_time, path, **fields)
     print(f"FINAL_VAL_LOSS:{final_val_loss}")
     print(f"WALL_TIME:{wall_time:.3f}")
     return result
@@ -264,18 +379,34 @@ def emit_result(final_val_loss: float, wall_time: float,
 
 # ─── Finish (stop the clock; score the model) ──────────────────────────────────
 
-def finish(model, *, device, world_size: int, rank: int) -> tuple[float, float]:
+def finish(model, *, device, world_size: int, rank: int,
+           training_time: float | None = None) -> tuple[float, float]:
     """The agent's explicit "I'm done; score this model" call.
 
     All ranks must call this (``validate`` runs a collective all_reduce). It barriers, runs a final
     ``validate(model)``, stops the official clock (``wall = perf_counter() - t0`` — the import->finish
     bracket, INCLUDING compile/training/validation per PLAN §5), and — on rank 0 only — EMITs the
-    trusted result (``result.json`` + legacy stdout lines). Returns ``(final_val_loss, wall_time)``.
+    enriched ``result.json`` record (+ legacy stdout markers). Returns ``(final_val_loss, wall_time)``.
+
+    `training_time` is the caller's honor-system §5 training-time (compile/val excluded); passed in
+    because the agent measures it (the runner only owns the official `wall_time`). Recorded into
+    ``result.json`` for the submission bundle (PLAN §6); ``None`` if the caller didn't track it.
     """
     if world_size > 1:
         dist.barrier()
     final_val_loss = validate(model, device=device, world_size=world_size)
     wall_time = time.perf_counter() - t0
     if rank == 0:
-        emit_result(final_val_loss, wall_time)
+        emit_result(final_val_loss, wall_time, training_time=training_time)
     return final_val_loss, wall_time
+
+
+# ─── Self-print the source at import (modded-nanoGPT style; PLAN §6) ────────────
+# For a real tool-launched run this fires the instant `train.py` does `import frozen_runner`, so the
+# script's own source is the FIRST thing in the log — making the log a self-contained submission.
+# Gated (rank 0 · tool-injected RUN_ID · entrypoint named train.py) so it never fires under pytest.
+if _should_emit_source_header():
+    try:
+        emit_source_header()
+    except Exception:
+        pass
