@@ -1,0 +1,238 @@
+{
+  "meta": {
+    "experiment": "experiments/test2/train.py",
+    "grid": [
+      0.1,
+      0.5,
+      1.0,
+      2.0,
+      5.0,
+      10.0,
+      20.0
+    ],
+    "n_steps": 1000,
+    "gpu": "H100",
+    "reference_auc": 15.02,
+    "image": "ghcr.io/varunneal/nanogpt-speedrun@sha256:851220ff9e7a229c00a0f8713a27009516078fd32bafdf61b66599a685cdbfd1"
+  },
+  "scored": {
+    "valid": true,
+    "reason": null,
+    "auc": 14.871581358108035,
+    "curve": [
+      {
+        "lr_mult": 0.1,
+        "run_id": "pt0",
+        "final_val_loss": 2.981579399108887,
+        "training_time": 867.6184097270002,
+        "clipped_loss": 2.981579399108887,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 0.5,
+        "run_id": "pt1",
+        "final_val_loss": 2.7488119125366213,
+        "training_time": 857.1097866959999,
+        "clipped_loss": 2.7488119125366213,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 1.0,
+        "run_id": "pt2",
+        "final_val_loss": 2.7483888626098634,
+        "training_time": 855.388516089,
+        "clipped_loss": 2.7483888626098634,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 2.0,
+        "run_id": "pt3",
+        "final_val_loss": 2.7393922805786133,
+        "training_time": 856.6132518499994,
+        "clipped_loss": 2.7393922805786133,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 5.0,
+        "run_id": "pt4",
+        "final_val_loss": 2.7698925018310545,
+        "training_time": 861.6465837949991,
+        "clipped_loss": 2.7698925018310545,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 10.0,
+        "run_id": "pt5",
+        "final_val_loss": 2.82379035949707,
+        "training_time": 863.5998470329996,
+        "clipped_loss": 2.82379035949707,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      },
+      {
+        "lr_mult": 20.0,
+        "run_id": "pt6",
+        "final_val_loss": 2.919423294067383,
+        "training_time": 864.2816881990002,
+        "clipped_loss": 2.919423294067383,
+        "over_cap": false,
+        "diverged": false,
+        "admissible": true
+      }
+    ],
+    "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+    "mean_loss": 2.8187540871756416,
+    "divergence_ceil": 8.317766166719343,
+    "n_points": 7,
+    "grid": [
+      0.1,
+      0.5,
+      1.0,
+      2.0,
+      5.0,
+      10.0,
+      20.0
+    ]
+  },
+  "records": [
+    {
+      "run_id": "pt0",
+      "lr_mult": 0.1,
+      "n_steps": 1000,
+      "final_val_loss": 2.981579399108887,
+      "training_time": 867.6184097270002,
+      "wall_time": 1127.8577142909999,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T19:53:19.375860+00:00",
+      "finished_at": "2026-07-09T20:12:07.233630+00:00"
+    },
+    {
+      "run_id": "pt1",
+      "lr_mult": 0.5,
+      "n_steps": 1000,
+      "final_val_loss": 2.7488119125366213,
+      "training_time": 857.1097866959999,
+      "wall_time": 956.036134963,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T20:12:18.786021+00:00",
+      "finished_at": "2026-07-09T20:28:14.822217+00:00"
+    },
+    {
+      "run_id": "pt2",
+      "lr_mult": 1.0,
+      "n_steps": 1000,
+      "final_val_loss": 2.7483888626098634,
+      "training_time": 855.388516089,
+      "wall_time": 955.5001382689998,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T20:28:34.195442+00:00",
+      "finished_at": "2026-07-09T20:44:29.695655+00:00"
+    },
+    {
+      "run_id": "pt3",
+      "lr_mult": 2.0,
+      "n_steps": 1000,
+      "final_val_loss": 2.7393922805786133,
+      "training_time": 856.6132518499994,
+      "wall_time": 955.3734420249998,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T20:44:49.880172+00:00",
+      "finished_at": "2026-07-09T21:00:45.253680+00:00"
+    },
+    {
+      "run_id": "pt4",
+      "lr_mult": 5.0,
+      "n_steps": 1000,
+      "final_val_loss": 2.7698925018310545,
+      "training_time": 861.6465837949991,
+      "wall_time": 960.6539518290006,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T21:01:05.288031+00:00",
+      "finished_at": "2026-07-09T21:17:05.942067+00:00"
+    },
+    {
+      "run_id": "pt5",
+      "lr_mult": 10.0,
+      "n_steps": 1000,
+      "final_val_loss": 2.82379035949707,
+      "training_time": 863.5998470329996,
+      "wall_time": 963.231834405,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T21:17:20.897243+00:00",
+      "finished_at": "2026-07-09T21:33:24.129149+00:00"
+    },
+    {
+      "run_id": "pt6",
+      "lr_mult": 20.0,
+      "n_steps": 1000,
+      "final_val_loss": 2.919423294067383,
+      "training_time": 864.2816881990002,
+      "wall_time": 965.1604551109995,
+      "code_sha256": "a416bb9530c39a13478ba5d36296e53bb2b66ba17b0f8da13e492b778b3d051d",
+      "started_at": "2026-07-09T21:33:36.202973+00:00",
+      "finished_at": "2026-07-09T21:49:41.363485+00:00"
+    }
+  ],
+  "points": [
+    {
+      "lr_mult": 0.1,
+      "final_val_loss": 2.981579399108887,
+      "training_time": 867.6184097270002,
+      "wall_time": 1127.8577142909999,
+      "log_tail": " read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4791 train_time:0ms\nstep:125/1000 val_loss:4.5050 train_time:107896ms\nstep:250/1000 val_loss:3.6209 train_time:217017ms\nstep:375/1000 val_loss:3.3056 train_time:324929ms\nstep:500/1000 val_loss:3.1635 train_time:433069ms\nstep:625/1000 val_loss:3.0775 train_time:541277ms\nstep:750/1000 val_loss:3.0229 train_time:649293ms\nstep:875/1000 val_loss:2.9912 train_time:759057ms\nstep:900/1000 val_loss:2.9873 train_time:780664ms\nstep:925/1000 val_loss:2.9844 train_time:802266ms\nstep:950/1000 val_loss:2.9826 train_time:823881ms\nstep:975/1000 val_loss:2.9817 train_time:846021ms\nstep:1000/1000 val_loss:2.9816 train_time:867618ms\nFINAL_VAL_LOSS:2.981579399108887\nWALL_TIME:1127.858\n"
+    },
+    {
+      "lr_mult": 0.5,
+      "final_val_loss": 2.7488119125366213,
+      "training_time": 857.1097866959999,
+      "wall_time": 956.036134963,
+      "log_tail": " read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4784 train_time:0ms\nstep:125/1000 val_loss:3.4457 train_time:107640ms\nstep:250/1000 val_loss:3.1345 train_time:214846ms\nstep:375/1000 val_loss:3.0122 train_time:321891ms\nstep:500/1000 val_loss:2.9193 train_time:429005ms\nstep:625/1000 val_loss:2.8530 train_time:536068ms\nstep:750/1000 val_loss:2.8027 train_time:643013ms\nstep:875/1000 val_loss:2.7641 train_time:750031ms\nstep:900/1000 val_loss:2.7584 train_time:771417ms\nstep:925/1000 val_loss:2.7539 train_time:792806ms\nstep:950/1000 val_loss:2.7508 train_time:814189ms\nstep:975/1000 val_loss:2.7491 train_time:835727ms\nstep:1000/1000 val_loss:2.7488 train_time:857110ms\nFINAL_VAL_LOSS:2.7488119125366213\nWALL_TIME:956.036\n"
+    },
+    {
+      "lr_mult": 1.0,
+      "final_val_loss": 2.7483888626098634,
+      "training_time": 855.388516089,
+      "wall_time": 955.5001382689998,
+      "log_tail": " read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4885 train_time:0ms\nstep:125/1000 val_loss:3.4525 train_time:107215ms\nstep:250/1000 val_loss:3.1503 train_time:214108ms\nstep:375/1000 val_loss:3.0257 train_time:320872ms\nstep:500/1000 val_loss:2.9285 train_time:427729ms\nstep:625/1000 val_loss:2.8591 train_time:534640ms\nstep:750/1000 val_loss:2.8060 train_time:641432ms\nstep:875/1000 val_loss:2.7655 train_time:748329ms\nstep:900/1000 val_loss:2.7592 train_time:769702ms\nstep:925/1000 val_loss:2.7542 train_time:791083ms\nstep:950/1000 val_loss:2.7507 train_time:812478ms\nstep:975/1000 val_loss:2.7488 train_time:833997ms\nstep:1000/1000 val_loss:2.7484 train_time:855389ms\nFINAL_VAL_LOSS:2.7483888626098634\nWALL_TIME:955.500\n"
+    },
+    {
+      "lr_mult": 2.0,
+      "final_val_loss": 2.7393922805786133,
+      "training_time": 856.6132518499994,
+      "wall_time": 955.3734420249998,
+      "log_tail": " read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4799 train_time:0ms\nstep:125/1000 val_loss:3.5790 train_time:107529ms\nstep:250/1000 val_loss:3.1946 train_time:214771ms\nstep:375/1000 val_loss:3.0597 train_time:321770ms\nstep:500/1000 val_loss:2.9498 train_time:428761ms\nstep:625/1000 val_loss:2.8691 train_time:535718ms\nstep:750/1000 val_loss:2.8090 train_time:642592ms\nstep:875/1000 val_loss:2.7610 train_time:749572ms\nstep:900/1000 val_loss:2.7534 train_time:770957ms\nstep:925/1000 val_loss:2.7471 train_time:792338ms\nstep:950/1000 val_loss:2.7426 train_time:813719ms\nstep:975/1000 val_loss:2.7399 train_time:835226ms\nstep:1000/1000 val_loss:2.7394 train_time:856613ms\nFINAL_VAL_LOSS:2.7393922805786133\nWALL_TIME:955.373\n"
+    },
+    {
+      "lr_mult": 5.0,
+      "final_val_loss": 2.7698925018310545,
+      "training_time": 861.6465837949991,
+      "wall_time": 960.6539518290006,
+      "log_tail": " read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4879 train_time:0ms\nstep:125/1000 val_loss:4.1556 train_time:108049ms\nstep:250/1000 val_loss:3.4324 train_time:215923ms\nstep:375/1000 val_loss:3.2162 train_time:323529ms\nstep:500/1000 val_loss:3.0976 train_time:431177ms\nstep:625/1000 val_loss:3.0148 train_time:538829ms\nstep:750/1000 val_loss:2.9188 train_time:646350ms\nstep:875/1000 val_loss:2.8260 train_time:753951ms\nstep:900/1000 val_loss:2.8088 train_time:775455ms\nstep:925/1000 val_loss:2.7947 train_time:796978ms\nstep:950/1000 val_loss:2.7816 train_time:818493ms\nstep:975/1000 val_loss:2.7725 train_time:840135ms\nstep:1000/1000 val_loss:2.7699 train_time:861647ms\nFINAL_VAL_LOSS:2.7698925018310545\nWALL_TIME:960.654\n"
+    },
+    {
+      "lr_mult": 10.0,
+      "final_val_loss": 2.82379035949707,
+      "training_time": 863.5998470329996,
+      "wall_time": 963.231834405,
+      "log_tail": "re read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4814 train_time:0ms\nstep:125/1000 val_loss:4.4523 train_time:108036ms\nstep:250/1000 val_loss:3.6711 train_time:215898ms\nstep:375/1000 val_loss:3.3585 train_time:323729ms\nstep:500/1000 val_loss:3.2218 train_time:431865ms\nstep:625/1000 val_loss:3.1033 train_time:540057ms\nstep:750/1000 val_loss:3.0151 train_time:648058ms\nstep:875/1000 val_loss:2.9161 train_time:755834ms\nstep:900/1000 val_loss:2.8910 train_time:777354ms\nstep:925/1000 val_loss:2.8695 train_time:798880ms\nstep:950/1000 val_loss:2.8477 train_time:820413ms\nstep:975/1000 val_loss:2.8303 train_time:842074ms\nstep:1000/1000 val_loss:2.8238 train_time:863600ms\nFINAL_VAL_LOSS:2.82379035949707\nWALL_TIME:963.232\n"
+    },
+    {
+      "lr_mult": 20.0,
+      "final_val_loss": 2.919423294067383,
+      "training_time": 864.2816881990002,
+      "wall_time": 965.1604551109995,
+      "log_tail": "e read \u2014 no optimizer step, so the trajectory is unchanged).\n    # The cadence is RUNNER-OWNED (frozen_runner.should_validate); the SCORED val is finish() at the\n    # end. Bracketed out of training_time (the += before / t0 reset after) so val isn't in the cap.\n    if frozen_runner.should_validate(step, TRAIN_STEPS):\n        dist.barrier()\n        training_time += time.perf_counter() - t0\n        val_loss = frozen_runner.validate(model, device=device, world_size=world_size)\n        if is_main:\n            # Runner-owned log line (strict format; PLAN \u00a76) \u2014 the agent formats nothing.\n            frozen_runner.log_val(step, TRAIN_STEPS, val_loss, training_time)\n        dist.barrier()\n        t0 = time.perf_counter()\n\n    if step == TRAIN_STEPS or training_time >= TIME_LIMIT:\n        break\n\n    # Training step\n    batch = next(train_loader, None)\n    if batch is None:\n        break\n    inputs, targets = batch\n    assert len(inputs) % MBS == 0\n    for i in range(len(inputs) // MBS):\n        # model(inputs) -> logits; compute the training loss HERE (identical math to baseline's\n        # in-forward CE, just moved into the loop): F.cross_entropy(..., reduction=\"sum\").\n        mb_inputs = inputs[i*MBS:(i+1)*MBS]\n        mb_targets = targets[i*MBS:(i+1)*MBS]\n        logits = model(mb_inputs)\n        loss = F.cross_entropy(logits.view(mb_targets.numel(), -1), mb_targets.view(-1), reduction=\"sum\")\n        loss.backward()\n    for p in model.parameters():\n        assert p.grad is not None\n        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)\n\n    eta = fo.lr_schedule(step)\n    for opt in optimizers:\n        for group in opt.param_groups:\n            group[\"lr\"] = group[\"initial_lr\"] * eta\n    for opt in optimizers:\n        opt.step()\n    model.zero_grad(set_to_none=True)\n\n# \"I'm done; score this model.\" All ranks call finish (validate runs a collective all_reduce); it\n# stops the official clock and, on rank 0, emits the enriched result.json record (+ legacy markers).\n# `training_time` (the honor-system \u00a75 quantity) is handed in so the record carries it (PLAN \u00a76).\nfrozen_runner.finish(model, device=device, world_size=world_size, rank=rank, training_time=training_time)\n\ndist.destroy_process_group()\n\n================================================================================\nstep:0/1000 val_loss:8.4828 train_time:0ms\nstep:125/1000 val_loss:5.1501 train_time:108043ms\nstep:250/1000 val_loss:4.0632 train_time:216162ms\nstep:375/1000 val_loss:3.6180 train_time:324008ms\nstep:500/1000 val_loss:3.4397 train_time:432093ms\nstep:625/1000 val_loss:3.3261 train_time:540120ms\nstep:750/1000 val_loss:3.1719 train_time:648206ms\nstep:875/1000 val_loss:3.0395 train_time:756314ms\nstep:900/1000 val_loss:3.0127 train_time:777885ms\nstep:925/1000 val_loss:2.9874 train_time:799462ms\nstep:950/1000 val_loss:2.9585 train_time:821023ms\nstep:975/1000 val_loss:2.9323 train_time:842713ms\nstep:1000/1000 val_loss:2.9194 train_time:864282ms\nFINAL_VAL_LOSS:2.919423294067383\nWALL_TIME:965.160\n"
+    }
+  ]
+}

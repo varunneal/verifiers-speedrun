@@ -466,3 +466,150 @@ async def run_sweep(
         # Always tear down the one warm box — success or mid-sweep failure. Points already run are
         # in `results` (and were surfaced via `on_point`); nothing provisioned is leaked.
         await runtime.stop()
+
+
+# ─── The agent surface: run() — one grid point on a WARM box, ledgered (PLAN §6/§7) ───────────────
+
+# Mirror of ``frozen_optimizer.TRAIN_STEPS`` / ``submit.N_STEPS_EXPECTED`` (=1000): the frozen step
+# budget a successful record carries when the caller didn't override ``n_steps`` (``frozen_runner``
+# defaults ``TRAIN_STEPS`` to "1000"). A crash-SYNTHESIZED record must match it, or ``submit_bundle``
+# would flag a budget mismatch (malformed) instead of scoring the crashed point as a divergence.
+# Kept a literal so this module stays torch-free (importing frozen_optimizer would pull in torch).
+DEFAULT_TRAIN_STEPS = 1000
+
+
+def _authoritative_provenance(run_id: str, lr_mult: float, n_steps: int,
+                              code_sha256: str) -> dict:
+    """The record fields the TOOL controls — never trusted off the box (PLAN §6).
+
+    The ledger key (``run_id``), the runner-injected multiplier (``lr_mult``), the frozen step
+    budget (``n_steps``), and the code identity (``code_sha256``) are all known host-side, so
+    ``run()`` STAMPS these over whatever the box wrote. That makes the ledgered record
+    host-authoritative for exactly the fields ``submit_bundle`` validates (grid coverage /
+    code-consistency / budget) and unifies the success and crash paths (the crash record is just
+    these + null measurements). In honor-system v1 the frozen runner already injects the same values
+    from the env we set, so this is belt-and-suspenders + deterministic, not a behaviour change.
+    """
+    return {
+        "run_id": run_id,
+        "lr_mult": float(lr_mult),
+        "n_steps": int(n_steps),
+        "code_sha256": code_sha256,
+    }
+
+
+async def _read_full_result(runtime, workdir: str) -> dict | None:
+    """Read the FULL ``result.json`` dict from the job's workdir (the enriched §6 record).
+
+    Unlike ``_parse_result_json`` (which collapses to ``(loss, wall)`` for the fresh-box SSOT),
+    this returns EVERY field ``submit_bundle`` needs (``final_val_loss`` / ``training_time`` /
+    timestamps + the runner-echoed provenance). Returns ``None`` for a missing / unparseable /
+    non-dict payload (a crash before ``finish()``); never raises.
+    """
+    try:
+        raw = await runtime.read(f"{workdir}/{RESULT_FILENAME}")
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def run(
+    runtime,
+    code: str,
+    *,
+    lr_mult: float,
+    ledger: dict,
+    n_steps: int | None = None,
+    nproc_per_node: int = 1,
+    run_id: str | None = None,
+    env: dict | None = None,
+    setup_cmd: str | None = None,
+    timeout: float | None = None,
+    poll_interval: float = 15.0,
+    log_path: str | Path | None = None,
+    log_tail_bytes: int = 65536,
+) -> tuple[dict, str]:
+    """Run ONE grid point on an already-started (WARM) runtime and ledger its full §6 run record.
+
+    This is the agent-surface iteration primitive (PLAN §6/§7, ROADMAP Phase 4): the engine behind
+    the eventual ``run(code, lr_mult)`` tool AND the Test-2 mock-agent driver — built as a plain
+    function so BOTH drive the IDENTICAL path in the IDENTICAL placement (no ops-path drift). It runs
+    ``code`` as ``train.py`` once, via the inner SSOT ``_run_job_on_box``, under ``runs/<run_id>/`` —
+    which IS PLAN §6's per-run directory, so the run's ``train.py`` / frozen modules / ``log.txt`` /
+    ``result.json`` all land there and sequential runs on the warm box never read each other's stale
+    outputs. It then reads back the FULL enriched ``result.json`` (not the ``(loss, wall)`` collapse),
+    stamps the host-authoritative provenance over it (``_authoritative_provenance``), writes the
+    record into ``ledger[run_id]``, and returns ``(record, logs)``.
+
+    The CALLER owns the box lifecycle (this never ``start()``s / ``stop()``s — like ``_run_job_on_box``,
+    the warm box is provisioned once and reused across the sweep) and owns the ``ledger`` mapping
+    (env-side ``SpeedrunState`` for the tool; a plain dict for the mock driver). ``run()`` writes
+    exactly ONE entry into it — this is what makes every tool-launched run submittable and
+    bash-launched runs not (PLAN §6: ``$LR_MULT`` / ``$RUN_ID`` stay runner-injected).
+
+    A crash / timeout before ``finish()`` (no ``result.json``) yields a SYNTHESIZED record with
+    ``final_val_loss=None`` so the point stays SCORABLE — ``submit_bundle`` clips it to the divergence
+    ceiling rather than rejecting the whole bundle as malformed.
+
+    Args:
+        runtime: an ALREADY-STARTED v1 runtime (the warm box) — subprocess on-box for Test-2 /
+            Phase-4, or any runtime for tests. ``run()`` does not manage its lifecycle.
+        code: the full ``train.py`` text for this point (one architecture across the whole sweep).
+        lr_mult: the runner-injected LR multiplier for this grid point (the agent never sets it).
+        ledger: a mutable mapping ``run_id -> record`` that ``run()`` writes this run's record into.
+        n_steps: the frozen step budget (``TRAIN_STEPS`` env). ``None`` ⇒ the frozen default (1000);
+            the synthesized record on a crash uses the same effective value so the budget check passes.
+        nproc_per_node: ``torchrun --nproc_per_node`` (1 on a 1×H100 warm box). The warm subprocess
+            runtime has no ``gpu`` field to derive it from, so the caller passes it explicitly.
+        run_id: the ledger key + per-run subdir name. Defaults to a fresh 12-hex id.
+        env / setup_cmd / timeout / poll_interval / log_path / log_tail_bytes: as ``_run_job_on_box``.
+
+    Returns:
+        ``(record, logs)`` — the ledgered §6 record dict (host-authoritative provenance + the
+        box-measured ``final_val_loss`` / ``training_time`` / ``wall_time`` / timestamps, or nulls
+        on a crash) and the recovered combined log (untrusted agent feedback).
+    """
+    run_id = run_id or uuid.uuid4().hex[:12]
+    code_sha256 = hashlib.sha256(code.encode()).hexdigest()
+    effective_steps = n_steps if n_steps is not None else DEFAULT_TRAIN_STEPS
+    workdir = f"runs/{run_id}"
+
+    # Launch + poll + recover on the warm box (the inner SSOT). We keep only the recovered logs —
+    # the trusted numbers come from the FULL result.json re-read below, not this collapsed return.
+    _loss, _wall, logs = await _run_job_on_box(
+        runtime,
+        code,
+        nproc_per_node=nproc_per_node,
+        n_steps=n_steps,
+        lr_mult=lr_mult,
+        env=env,
+        setup_cmd=setup_cmd,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        log_path=log_path,
+        log_tail_bytes=log_tail_bytes,
+        run_id=run_id,
+        workdir=workdir,
+    )
+
+    provenance = _authoritative_provenance(run_id, lr_mult, effective_steps, code_sha256)
+    box_record = await _read_full_result(runtime, workdir)
+    if box_record is None:
+        # Crash / timeout before finish(): no result.json. Synthesize a SCORABLE diverged record —
+        # host-authoritative provenance + null measurements → submit_bundle clips it to the ceiling.
+        record = {
+            **provenance,
+            "final_val_loss": None,
+            "training_time": None,
+            "wall_time": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+    else:
+        # Success: keep the box-MEASURED fields (loss / training_time / wall / timestamps) but stamp
+        # the provenance WE control over whatever the box echoed — deterministic + tamper-legible.
+        record = {**box_record, **provenance}
+
+    ledger[run_id] = record
+    return record, logs
