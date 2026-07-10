@@ -1,155 +1,239 @@
-"""MCP toolset for the nanogpt-speedrun environment.
+"""Track-B MCP toolset — the agent's surface: `run` + `submit` (PLAN §7/§8, ROADMAP Phase 4).
 
-Provides the Modal submission tool — the agent's way to run training scripts
-on GPU hardware. Results are written to disk for inspection via bash.
+Two tools, no `sweep` macro (the sweep loop is the agent's — PLAN §6): `run` trains the current
+`train.py` at one LR multiplier on the warm box and ledgers the runner-emitted §6 record; `submit`
+scores a chosen full-grid bundle of those records into an AUC. Both are thin `@vf.tool` wrappers over
+the already-GPU-validated surface — `training.run` and `submit.submit_bundle` (Test 2 drove the
+IDENTICAL functions in the IDENTICAL on-box placement via a hand-written mock driver; this replaces
+that driver with the real toolset).
+
+Placement (PLAN §7): the toolset is **colocated** — it runs inside the harness's own GPU-box
+filesystem, so it can read the `train.py` the agent's bash/edit wrote. A `@vf.tool` gets no runtime
+handle, so `run` lazily creates its own on-box **`SubprocessRuntime`** (cached on `self`, started
+once, reused across all points so the box's inductor cache amortizes torch.compile to once) and hands
+it to `training.run`. Records land in `self.state.runs` (the env-side ledger); a bash-launched run
+creates no record and is not submittable ($LR_MULT / $RUN_ID stay runner-injected — PLAN §6).
 """
 
-import hashlib
+import asyncio
 from pathlib import Path
 
-import modal
 import verifiers.v1 as vf
 
 from ..state import SpeedrunState
+from ..submit import GRID, N_STEPS_EXPECTED, TRAINING_TIME_CAP_S, submit_bundle
+from ..training import run as training_run
 
 
 class SpeedrunToolsetConfig(vf.ToolsetConfig):
-    target_loss: float = 3.28
-    max_submissions: int = 10
+    """Config for the Track-B toolset. Placement + the frozen sweep parameters the tools need."""
 
+    colocated: bool = True
+    """Share the harness's GPU-box filesystem (so `run` can read the agent's `train.py`) — effectively
+    mandatory for this toolset (PLAN §7). Overrides `ToolsetConfig`'s `False` default."""
 
-def _parse_output(output: str) -> dict:
-    """Parse training output for final loss and wall time."""
-    result = {"final_loss": None, "wall_time": None}
-    for line in output.split("\n"):
-        if "FINAL_VAL_LOSS:" in line:
-            try:
-                result["final_loss"] = float(line.split("FINAL_VAL_LOSS:")[1].strip())
-            except (ValueError, IndexError):
-                pass
-        elif "WALL_TIME:" in line:
-            try:
-                result["wall_time"] = float(line.split("WALL_TIME:")[1].strip())
-            except (ValueError, IndexError):
-                pass
-    return result
+    entrypoint: str = "train.py"
+    """The file the agent edits and `run` trains — read fresh on every `run` call, so all grid points
+    hash to the SAME `code_sha256` as long as the agent doesn't edit mid-sweep (a bundle must be
+    code-consistent — PLAN §6)."""
+
+    n_steps: int = N_STEPS_EXPECTED
+    """The frozen Track-B step budget (1000). `submit` requires every record to carry this; a reduced
+    value is a cheaper POC knob but then the scored bundle must use the same value."""
+
+    grid: tuple[float, ...] = GRID
+    """The frozen LR-multiplier grid a submittable bundle must cover exactly (one record per point)."""
+
+    cap_seconds: float = TRAINING_TIME_CAP_S
+    """The per-run training-time admissibility cap (20 min); an over-cap point forfeits to the ceiling."""
+
+    nproc_per_node: int = 1
+    """`torchrun --nproc_per_node` — 1 on a 1×H100 warm box (the SubprocessRuntime has no `gpu` field
+    to derive it from)."""
+
+    run_timeout: float = 2400.0
+    """Per-point training-poll deadline in seconds (default 40 min; the ~1000-step baseline is ~18 min).
+    A point that blows past this yields a synthesized crash record (scores at the ceiling)."""
+
+    poll_interval: float = 15.0
+    """Seconds between on-box completion polls."""
+
+    log_tail_chars: int = 4000
+    """How much of the run's recovered log to surface back to the agent as feedback."""
 
 
 class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
-    TOOL_PREFIX = "modal"
+    TOOL_PREFIX = "speedrun"
 
-    @vf.tool(name="run_training")
-    async def run_training(self, script_path: str, run_id: str, env: dict | None = None) -> str:
-        """Submit a training script to execute on GPU via Modal.
+    async def _ensure_runtime(self):
+        """Lazily create + start the on-box `SubprocessRuntime`, cached on `self` and reused across all
+        `run` calls (so the box's `/tmp` inductor cache amortizes torch.compile to point #1 only).
 
-        Reads the script from the given file path, sends it to Modal for
-        execution via torchrun, and writes the full training log to
-        runs/<run_id>.log. Returns a short summary of the result.
+        A `@vf.tool` gets no runtime handle (PLAN §7), so we make one here. `SubprocessRuntime` is local
+        (`is_local`, has `run_background`) — on the colocated GPU box it launches `torchrun` as a local
+        subprocess that sees the GPU, the exact placement GPU-validated in Test 2. Tests inject a fake by
+        pre-setting `self._runtime`, so this only builds the real runtime when none was provided.
+        """
+        rt = getattr(self, "_runtime", None)
+        if rt is not None:
+            return rt
+        lock = getattr(self, "_runtime_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._runtime_lock = lock
+        async with lock:
+            rt = getattr(self, "_runtime", None)
+            if rt is None:
+                # Imported here (not at module scope) so `import nanogpt_speedrun` stays light and the
+                # backend dep is only pulled where the box is actually provisioned.
+                from verifiers.v1.runtimes import make_runtime
+                from verifiers.v1.runtimes.subprocess import SubprocessConfig
+
+                rt = make_runtime(SubprocessConfig(), name="speedrun-onbox")
+                await rt.start()
+                self._runtime = rt
+        return rt
+
+    @vf.tool(name="run")
+    async def run_point(self, lr_mult: float = 1.0, run_id: str | None = None) -> str:
+        """Train your current train.py at ONE learning-rate multiplier and record the result.
+
+        Reads train.py from your workspace, runs it for the frozen step budget with the LR scaled by
+        `lr_mult` (the frozen optimizer applies the multiplier — you never set it in code), and ledgers
+        the official run record under a `run_id`. Returns that run_id, the measured final val loss +
+        training time, how much of the grid you still need for a submittable bundle, and a tail of the
+        training log (for your own guidance — the official numbers are the recorded ones).
+
+        Run each grid multiplier once, all from the SAME train.py (edit only BETWEEN architectures, not
+        between grid points — a bundle must be one architecture). Runs are sequential and each is
+        ~15-20 min, so spend them deliberately.
 
         Args:
-            script_path: Path to the training script file (e.g. "train.py").
-            run_id: Short identifier for this run (e.g. "muon-lr0.03-wd0.01").
-            env: Optional dict of environment variables to pass to the training process.
+            lr_mult: the LR multiplier for this point. Submittable bundles need one run at each grid
+                multiplier; off-grid values are allowed for exploration but can't go in a bundle.
+            run_id: an optional short label for this run (e.g. "v3-1x"); auto-generated if omitted.
 
         Returns:
-            Summary of the run result. Full log is written to runs/<run_id>.log.
+            A human summary incl. the `run_id` to reference in `submit`, plus the log tail.
         """
-        if self.state.num_submissions >= self.state.max_submissions:
-            return (
-                f"SUBMISSION LIMIT REACHED ({self.state.max_submissions} runs). "
-                "No more submissions allowed."
+        path = Path(self.config.entrypoint)
+        try:
+            code = path.read_text()
+        except OSError as e:
+            return f"ERROR: could not read {self.config.entrypoint}: {e}"
+        if not code.strip():
+            return f"ERROR: {self.config.entrypoint} is empty — write your architecture there first."
+
+        try:
+            runtime = await self._ensure_runtime()
+            record, logs = await training_run(
+                runtime,
+                code,
+                lr_mult=lr_mult,
+                ledger=self.state.runs,
+                n_steps=self.config.n_steps,
+                nproc_per_node=self.config.nproc_per_node,
+                run_id=run_id,
+                timeout=self.config.run_timeout,
+                poll_interval=self.config.poll_interval,
             )
+        except Exception as e:  # noqa: BLE001 — an infra failure must return, not crash the server
+            return f"ERROR: run failed to launch: {type(e).__name__}: {e}"
 
-        # Read the script from disk
-        path = Path(script_path)
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        if not path.exists():
-            return f"ERROR: File not found: {script_path}"
-        try:
-            training_script = path.read_text()
-        except Exception as e:
-            return f"ERROR: Could not read {script_path}: {e}"
+        return self._format_run_summary(record, logs)
 
-        if not training_script.strip():
-            return f"ERROR: {script_path} is empty"
+    @vf.tool
+    async def submit(self, run_ids: list[str]) -> str:
+        """Score a full-grid bundle of runs as your LR-sensitivity AUC (this ENDS your session).
 
-        code_hash = hashlib.sha256(training_script.encode()).hexdigest()[:10]
+        Pass one `run_id` per grid multiplier, all from the same architecture. The bundle is validated
+        (covers the whole grid, one record per multiplier, all the same code) and scored: the AUC of the
+        final val loss over log(LR multiplier). LOWER AUC = better + more LR-robust — that is your score.
 
-        # Ensure runs/ directory exists
-        runs_dir = Path("runs")
-        runs_dir.mkdir(exist_ok=True)
-        log_path = runs_dir / f"{run_id}.log"
+        A malformed bundle (missing a grid point, mixed architectures, wrong step budget) is reported and
+        is RESUBMITTABLE — it does not end the session. A valid submission does.
 
-        try:
-            fn = modal.Function.from_name("nanogpt-speedrun", "run_training")
-            output = await fn.remote.aio(training_script, env=env)
-        except Exception as e:
-            self.state.num_submissions += 1
-            self.state.num_errors += 1
-            error_msg = str(e)[:500]
-            log_path.write_text(f"[ERROR]: {error_msg}")
-            runs = self.state.get("runs", [])
-            runs.append({"run_id": run_id, "code_hash": code_hash, "error": error_msg})
-            self.state["runs"] = runs
-            return f"RUN FAILED. Log: {log_path}\nError: {error_msg}"
+        Args:
+            run_ids: the run ids (returned by `run`) that form the bundle — one per grid multiplier.
 
-        if output is None or "[ERROR]" in (output or ""):
-            self.state.num_submissions += 1
-            self.state.num_errors += 1
-            log_path.write_text(output or "No output")
-            runs = self.state.get("runs", [])
-            runs.append({"run_id": run_id, "code_hash": code_hash, "error": output or "No output"})
-            self.state["runs"] = runs
-            return f"RUN FAILED. Log: {log_path}\n{(output or 'No output')[:500]}"
+        Returns:
+            Either the scored AUC + per-point curve (session complete), or a malformed-bundle reason.
+        """
+        self.state.n_submits += 1
 
-        # Write full log to disk
-        log_path.write_text(output)
+        unknown = [rid for rid in run_ids if rid not in self.state.runs]
+        if unknown:
+            return (f"ERROR: unknown run_id(s): {unknown}. Only ids returned by `run` are submittable "
+                    "(bash-launched runs create no record). Your session did NOT end.")
 
-        parsed = _parse_output(output)
-        self.state.num_submissions += 1
-
-        reached_target = (
-            parsed["final_loss"] is not None and parsed["final_loss"] <= self.config.target_loss
+        records = [self.state.runs[rid] for rid in run_ids]
+        result = submit_bundle(
+            records,
+            grid=self.config.grid,
+            n_steps=self.config.n_steps,
+            cap_seconds=self.config.cap_seconds,
         )
+        if not result["valid"]:
+            return (f"MALFORMED bundle (resubmittable — session did NOT end): {result['reason']}\n"
+                    "Fix it (usually: run the missing grid multiplier, or make sure every run in the "
+                    "bundle is the same unedited train.py) and submit again.")
 
-        record = {
-            "run_id": run_id,
-            "code_hash": code_hash,
-            "reached_target": reached_target,
-            "final_loss": parsed["final_loss"],
-            "wall_time": parsed["wall_time"],
-            "log_path": str(log_path),
-        }
-        runs = self.state.get("runs", [])
-        runs.append(record)
-        self.state["runs"] = runs
+        auc = result["auc"]
+        if self.state.best_auc < 0 or auc < self.state.best_auc:
+            self.state.best_auc = auc
+            self.state.best_result = result
+        self.state.submitted = True
+        return self._format_submit_summary(result)
 
-        if reached_target and parsed["wall_time"] is not None:
-            self.state.num_successful += 1
-            if self.state.best_time < 0 or parsed["wall_time"] < self.state.best_time:
-                self.state.best_time = parsed["wall_time"]
-                self.state.best_run_id = run_id
+    # ── formatting helpers (agent-facing feedback) ────────────────────────────────────────────────
 
-        # Build summary
-        lines = [
-            f"Run '{run_id}' completed. ({self.state.num_submissions}/{self.state.max_submissions} submissions used)",
-            f"Log: {log_path}",
-            "",
-        ]
-        if reached_target:
-            lines.append(f">>> TARGET REACHED in {parsed['wall_time']:.1f}s <<<")
-            lines.append(f"Final val loss: {parsed['final_loss']:.5f} (target: {self.config.target_loss})")
+    def _format_run_summary(self, record: dict, logs: str) -> str:
+        rid = record["run_id"]
+        mult = record["lr_mult"]
+        loss = record.get("final_val_loss")
+        tt = record.get("training_time")
+        lines = [f"run_id={rid}  lr_mult={mult}  n_steps={record['n_steps']}"]
+        if loss is None:
+            lines.append("RESULT: no result.json (crash / timeout / divergence) — this point would "
+                         "score at the divergence ceiling if submitted.")
         else:
-            lines.append("Target NOT reached.")
-            if parsed["final_loss"]:
-                lines.append(f"Final val loss: {parsed['final_loss']:.5f} (target: {self.config.target_loss})")
-        if parsed["wall_time"]:
-            lines.append(f"Wall time: {parsed['wall_time']:.1f}s")
-        if self.state.best_time > 0:
-            lines.append(f"\nBest so far: {self.state.best_time:.1f}s (run '{self.state.best_run_id}')")
-        lines.append(f"\nUse bash to inspect the full log: cat {log_path}")
+            lines.append(f"final_val_loss={loss:.4f}  training_time={tt}s  "
+                         f"wall_time={record.get('wall_time')}s")
+            if tt is not None and tt > self.config.cap_seconds:
+                lines.append(f"WARNING: training_time {tt:.0f}s exceeds the "
+                             f"{self.config.cap_seconds:.0f}s cap — this point forfeits to the ceiling "
+                             "if submitted.")
 
+        covered = {r["lr_mult"] for r in self.state.runs.values()}
+        missing = [m for m in self.config.grid
+                   if not any(abs(m - c) <= 1e-9 for c in covered)]
+        lines.append(
+            f"ledger: {len(self.state.runs)} run(s) recorded; grid multipliers still needed for a "
+            f"submittable bundle: {missing if missing else 'none — ready to submit'}"
+        )
+        tail = logs[-self.config.log_tail_chars:] if logs else ""
+        lines += ["", "--- log tail (your feedback; official numbers are the recorded ones) ---", tail]
+        return "\n".join(lines)
+
+    def _format_submit_summary(self, result: dict) -> str:
+        lines = [
+            f"SUBMITTED ✓  AUC over log(LR multiplier) = {result['auc']:.4f}  "
+            f"(mean loss {result['mean_loss']:.4f}, {result['n_points']} points, "
+            f"divergence ceil {result['divergence_ceil']:.4f}).",
+            "Lower AUC = better + more LR-robust. Your session is complete.",
+            "",
+            "curve (final val loss vs LR multiplier):",
+        ]
+        for pt in result["curve"]:
+            flags = []
+            if pt["diverged"]:
+                flags.append("diverged")
+            if pt["over_cap"]:
+                flags.append("over-cap")
+            lines.append(
+                f"  {pt['lr_mult']:>6}x  loss={pt['final_val_loss']}  "
+                f"clipped={pt['clipped_loss']:.4f}  [{','.join(flags) or 'ok'}]"
+            )
         return "\n".join(lines)
 
 
