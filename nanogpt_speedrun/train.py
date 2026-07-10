@@ -12,6 +12,9 @@ Contract (PLAN §2):
   * `frozen_runner.get_train_loader(...)` supplies the train-only stream (never the val set).
   * `frozen_runner.validate(model, ...)` gives periodic feedback (optional, agent's own use).
   * `frozen_runner.finish(model, ...)` runs the final validate, stops the clock, emits the result.
+
+Launch: `torchrun --standalone --nproc_per_node=1 train.py` (1×H100). For a cheap smoke, set a small
+step budget: `TRAIN_STEPS=20 torchrun --standalone --nproc_per_node=1 train.py`.
 """
 
 import copy
@@ -160,7 +163,8 @@ class GPT(nn.Module):
 # frozen_optimizer.muon_step_stacked, imported as fo above.)
 
 TRAIN_STEPS = fo.TRAIN_STEPS  # FROZEN step budget (default 1000; runner may override for smoke runs)
-TIME_LIMIT = 7200  # 2 hours (feedback-loop safety guard on the reference's own training_time)
+TIME_LIMIT = 7200  # coarse 2h safety guard so a runaway self-terminates — NOT the scoring cap (that
+#                    is the ~20-min training-time admissibility cap enforced at submit; PLAN §5)
 
 model = GPT(vocab_size=VOCAB_SIZE, num_layers=12, model_dim=768).cuda()
 model.compile(dynamic=False)
@@ -177,6 +181,8 @@ for p in model.parameters():
 # weight to the architecture, slot it here deliberately (2D hidden matrix → Muon; embedding /
 # output head / 1D gain+bias → AdamW). The optimizer defs, their hyperparameters, and the base
 # LRs (fo.LR_*, already carrying the runner-injected multiplier) are frozen — don't redefine them.
+# WATCH OUT: only ndim<2 params are auto-collected (scalar_params). A new 2D weight you forget to add
+# to muon_params lands in NO optimizer and silently stays at init — check every param is in one group.
 
 # 2D hidden matrices → Muon (one entry per matrix; extend this when you add hidden weights).
 muon_params = []

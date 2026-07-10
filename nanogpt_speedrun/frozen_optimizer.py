@@ -195,6 +195,12 @@ def init_weights(model) -> None:
     zero-init), ``*embed*`` weights standard-normal, other weights normal with std
     ``sqrt(0.33)/sqrt(fan_in)``, biases zeroed, ``gains`` set to 1. Name-keyed so it applies to
     whatever architecture the agent builds (params whose names don't match keep torch defaults).
+
+    Extending the arch: init keys on the NAME SUFFIX — any ``*.weight`` is initialized for you (a
+    ``proj`` in the name → zeroed for a residual branch, ``embed`` → the large N(0,1), else → the
+    fan-in normal above); ``*.bias`` → 0; ``*.gains`` → 1. The footguns are the special cases: a
+    residual projection you want zeroed must have ``proj`` in its name, a learnable gain must be named
+    ``*gains``, and a param ending in none of weight/bias/gains keeps torch's default — set it yourself.
     """
     for name, p in model.named_parameters():
         w = p.data

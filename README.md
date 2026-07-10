@@ -17,7 +17,7 @@ uv run vf-eval nanogpt-speedrun
 
 ## Challenge
 
-- ~162M param GPT, FineWeb 10B, SentencePiece tokenizer (vocab_size=4096)
+- ~90M param GPT, FineWeb 10B, SentencePiece tokenizer (vocab_size=4096)
 - H100 GPU(s) via torchrun
 - Target: 3.28 val loss
 - Metric: seconds to reach target

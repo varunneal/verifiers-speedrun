@@ -195,7 +195,8 @@ def test_stop_fires_when_budget_exhausted():
     import time
 
     ts = _taskset(budget_seconds=10.0)
-    trace = _FakeTrace(SpeedrunState(started_at=time.monotonic() - 1000.0))
+    # started_at is epoch wall-clock (state.py) so the box-side tools can read it — 1000s ago exhausts.
+    trace = _FakeTrace(SpeedrunState(started_at=time.time() - 1000.0))
     assert asyncio.run(ts.budget_or_submitted(trace)) is True
 
 
@@ -245,6 +246,54 @@ def test_group_reward_all_unsubmitted_is_zero():
     ts = _taskset()
     traces = [_FakeTrace(SpeedrunState()), _FakeTrace(SpeedrunState())]
     assert asyncio.run(ts.best_in_group(traces)) == [0.0, 0.0]
+
+
+# ── status tool + budget surfacing ──────────────────────────────────────────────
+
+def test_status_reports_budget_and_coverage(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.chdir(tmp_path)
+    ts = _toolset(FakeWarmRuntime(), budget_seconds=12600.0)
+    ts._inert_state.started_at = time.time() - 600.0  # 10 min into a 210-min budget
+    ts._inert_state.runs = {"a": {"lr_mult": 1.0}}  # one grid point covered
+    out = asyncio.run(ts.status())
+    assert "research budget" in out and "min left" in out
+    assert "still needed" in out and "20" in out  # 20x not covered yet
+    assert "none yet" in out  # no valid submission
+
+
+def test_status_without_budget_says_clock_not_started():
+    ts = _toolset(FakeWarmRuntime())  # budget_seconds defaults to 0, started_at 0
+    out = asyncio.run(ts.status())
+    assert "starts on your first" in out
+
+
+def test_run_summary_includes_budget_line_when_injected(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("ARCH")
+    ts = _toolset(FakeWarmRuntime(), budget_seconds=12600.0)
+    ts._inert_state.started_at = time.time() - 300.0
+    summary = asyncio.run(ts.run_point(lr_mult=1.0, run_id="r1"))
+    assert "research budget" in summary and "min left" in summary
+
+
+def test_run_summary_omits_budget_line_when_unset(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("ARCH")
+    ts = _toolset(FakeWarmRuntime())  # no budget injected (test/manual path)
+    summary = asyncio.run(ts.run_point(lr_mult=1.0, run_id="r1"))
+    assert "research budget" not in summary
+
+
+def test_taskset_tools_propagates_budget_into_toolset():
+    ts = NanoGPTSpeedrunTaskset(NanoGPTSpeedrunConfig(budget_seconds=999.0))
+    task = ts.load_tasks()[0]
+    toolset = ts.tools(task)[0]
+    assert toolset.config.budget_seconds == 999.0
+    assert toolset.config.grid == GRID  # the rest of the toolset config is preserved
 
 
 # ── state strictness (the broken dict-access SpeedrunState is gone) ──────────────

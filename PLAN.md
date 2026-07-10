@@ -47,7 +47,7 @@ nuance on how to time validation without perverse incentives.)
   - `sp8192` — vocab ~8192 (alternate)
 - Shards are uint16 binary with a 256×int32 header (`tokenize_fineweb.py`), hosted on HF
   (`varunneal/fineweb-tokenized`): 50 train shards (~5B tokens) + a val shard.
-- Baseline model: ~162M-param GPT (Muon for the 2D block params + AdamW for embed/head/
+- Baseline model: ~90M-param GPT (Muon for the 2D block params + AdamW for embed/head/
   scalars), RMSNorm, rotary, ReLU² MLP. See `nanogpt_speedrun/baseline.py`.
 
 ---

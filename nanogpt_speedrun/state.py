@@ -37,5 +37,8 @@ class SpeedrunState(vf.State):
     mirrored into `trace.info` by `finalize`."""
 
     started_at: float = 0.0
-    """A monotonic timestamp stamped at the agent's first turn by the budget `@stop` (PLAN §11);
-    ``0.0`` means unstamped. Not the scored quantity — just the research-clock origin."""
+    """A wall-clock (epoch `time.time()`) timestamp stamped at the agent's first turn by the budget
+    `@stop` (PLAN §11); ``0.0`` means unstamped. Epoch, not `monotonic`, on purpose: `@stop` runs
+    host-side but the colocated toolset runs in the GPU box, and only the wall clock agrees across the
+    two machines — so the `status`/`run` tools can compute remaining budget consistently with the
+    host-side stop. Not the scored quantity — just the research-clock origin."""

@@ -16,6 +16,7 @@ creates no record and is not submittable ($LR_MULT / $RUN_ID stay runner-injecte
 """
 
 import asyncio
+import time
 from pathlib import Path
 
 import verifiers.v1 as vf
@@ -60,6 +61,11 @@ class SpeedrunToolsetConfig(vf.ToolsetConfig):
 
     log_tail_chars: int = 4000
     """How much of the run's recovered log to surface back to the agent as feedback."""
+
+    budget_seconds: float = 0.0
+    """The wall-clock research budget `T`, injected by the taskset (SSOT lives on `NanoGPTSpeedrunConfig`
+    — PLAN §11) so the colocated `run`/`status` tools can surface remaining time. ``0`` = not surfaced
+    (the manual-run / test path with no taskset to inject it)."""
 
 
 class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
@@ -185,7 +191,50 @@ class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
         self.state.submitted = True
         return self._format_submit_summary(result)
 
+    @vf.tool
+    async def status(self) -> str:
+        """Check your research budget and progress WITHOUT spending any of it (free — no GPU).
+
+        Returns how much wall-clock research budget remains, which grid multipliers you've already
+        recorded vs. still need for a submittable bundle, and your best submitted AUC so far. Use it to
+        decide whether to keep iterating on the architecture or commit the current grid to a submission.
+
+        Returns:
+            A human summary of remaining budget + grid coverage + best AUC.
+        """
+        budget = self._budget_line()
+        lines = [budget if budget else "research budget: the clock starts on your first `run`."]
+        missing = self._missing_grid()
+        lines.append(
+            f"ledger: {len(self.state.runs)} run(s) recorded; grid multipliers still needed for a "
+            f"submittable bundle: {missing if missing else 'none — full grid ready to submit'}"
+        )
+        if self.state.best_auc >= 0:
+            lines.append(f"best submitted AUC so far: {self.state.best_auc:.4f} (lower = better).")
+        else:
+            lines.append("best submitted AUC so far: none yet.")
+        return "\n".join(lines)
+
     # ── formatting helpers (agent-facing feedback) ────────────────────────────────────────────────
+
+    def _missing_grid(self) -> list[float]:
+        """Grid multipliers not yet recorded in the ledger — what a submittable bundle still needs."""
+        covered = {r["lr_mult"] for r in self.state.runs.values()}
+        return [m for m in self.config.grid
+                if not any(abs(m - c) <= 1e-9 for c in covered)]
+
+    def _budget_line(self) -> str | None:
+        """One-line remaining-research-budget readout, or None when the clock isn't available (no
+        budget injected, or not yet stamped — the manual-run / test path with no taskset)."""
+        total = self.config.budget_seconds
+        started = self.state.started_at
+        if total <= 0 or started <= 0:
+            return None
+        elapsed = max(0.0, time.time() - started)
+        remaining = total - elapsed
+        return (f"research budget: ~{remaining / 60:.0f} min left of ~{total / 60:.0f} min "
+                f"(~{elapsed / 60:.0f} min spent; the clock counts everything on the box, "
+                f"including your own thinking, and ends the session at 0).")
 
     def _format_run_summary(self, record: dict, logs: str) -> str:
         rid = record["run_id"]
@@ -204,13 +253,14 @@ class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
                              f"{self.config.cap_seconds:.0f}s cap — this point forfeits to the ceiling "
                              "if submitted.")
 
-        covered = {r["lr_mult"] for r in self.state.runs.values()}
-        missing = [m for m in self.config.grid
-                   if not any(abs(m - c) <= 1e-9 for c in covered)]
+        missing = self._missing_grid()
         lines.append(
             f"ledger: {len(self.state.runs)} run(s) recorded; grid multipliers still needed for a "
             f"submittable bundle: {missing if missing else 'none — ready to submit'}"
         )
+        budget = self._budget_line()
+        if budget:
+            lines.append(budget)
         tail = logs[-self.config.log_tail_chars:] if logs else ""
         lines += ["", "--- log tail (your feedback; official numbers are the recorded ones) ---", tail]
         return "\n".join(lines)

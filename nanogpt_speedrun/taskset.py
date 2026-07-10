@@ -17,6 +17,7 @@ from pathlib import Path
 
 import verifiers.v1 as vf
 
+from .auc import DIVERGENCE_CEIL, VOCAB_SIZE
 from .prompts import SYSTEM_PROMPT, TASK_PROMPT
 from .servers.speedrun import SpeedrunToolset, SpeedrunToolsetConfig
 from .state import SpeedrunState
@@ -53,6 +54,11 @@ class NanoGPTSpeedrunConfig(vf.TasksetConfig):
     AUC (ceil ln(4096) × log-range of the default grid ≈ 8.32 × 5.3 ≈ 44) — i.e. "didn't submit" scores
     like "submitted a fully-diverged architecture", strictly worse than any real curve."""
 
+    ref_seconds_per_step: float = 1.0
+    """Measured 1×H100 wall-seconds per training step (~1000 s for 1000 steps). The prompt derives its
+    budget math (per-run / per-grid minutes) from this — per-step so it recomputes when n_steps or the
+    grid changes, instead of hardcoding derived minutes that drift."""
+
     tools: SpeedrunToolsetConfig = SpeedrunToolsetConfig(colocated=True)
     """The Track-B toolset config — also the SSOT for the grid / step budget / per-run cap the prompt
     renders from (no duplicated constants on the taskset)."""
@@ -64,12 +70,24 @@ class NanoGPTSpeedrunTaskset(
     def load_tasks(self) -> list[NanoGPTSpeedrunTask]:
         tc = self.config.tools
         grid_str = ", ".join(_fmt_mult(m) for m in tc.grid)
+        # Derive the budget narrative from the base inputs — no hardcoded minutes/counts in the prompt.
+        n_points = len(tc.grid)
+        run_seconds = tc.n_steps * self.config.ref_seconds_per_step
+        grid_seconds = n_points * run_seconds
+        grids_in_budget = self.config.budget_seconds / grid_seconds if grid_seconds > 0 else 0.0
         system_prompt = SYSTEM_PROMPT.format(
             grid=grid_str,
+            num_grid_points=n_points,
             n_steps=tc.n_steps,
+            vocab=VOCAB_SIZE,
+            divergence_ceil=DIVERGENCE_CEIL,
             cap_minutes=tc.cap_seconds / 60.0,
             budget_minutes=self.config.budget_seconds / 60.0,
+            run_minutes=run_seconds / 60.0,
+            grid_minutes=grid_seconds / 60.0,
+            grids_in_budget=grids_in_budget,
             run_tool=f"{SpeedrunToolset.TOOL_PREFIX}_run",
+            status_tool=f"{SpeedrunToolset.TOOL_PREFIX}_status",
             submit_tool=f"{SpeedrunToolset.TOOL_PREFIX}_submit",
         )
         task_prompt = TASK_PROMPT.format(grid=grid_str, n_steps=tc.n_steps)
@@ -79,7 +97,13 @@ class NanoGPTSpeedrunTaskset(
         ]
 
     def tools(self, task: NanoGPTSpeedrunTask) -> list[vf.Toolset]:
-        return [SpeedrunToolset(self.config.tools)]
+        # Propagate the research budget into the toolset so the colocated `run`/`status` tools can
+        # surface remaining time. The taskset config stays the SSOT (the prompt renders from it too);
+        # the toolset just gets a copy of the one number it needs.
+        cfg = self.config.tools.model_copy(
+            update={"budget_seconds": self.config.budget_seconds}
+        )
+        return [SpeedrunToolset(cfg)]
 
     async def setup(self, task: NanoGPTSpeedrunTask, runtime: vf.Runtime) -> None:
         """Stage the reference `train.py` + frozen modules into the agent's workspace before it starts,
@@ -110,7 +134,7 @@ class NanoGPTSpeedrunTaskset(
         st = trace.state
         if st.submitted:
             return True
-        now = time.monotonic()
+        now = time.time()  # epoch, not monotonic — the box-side tools read started_at too (state.py)
         if st.started_at == 0.0:
             st.started_at = now  # first turn — start the research clock
             return False

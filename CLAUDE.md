@@ -2,6 +2,8 @@
 
 A verifiers v1 environment for ML autoresearch. An LLM agent iteratively modifies and submits GPT training scripts to GPU hardware (Modal), aiming to reach a target validation loss in minimal wall-clock time.
 
+**Do not use the project memory system for this repo.** ROADMAP.md (live phase status + numbers), PLAN.md (design).
+
 ## Verifiers v1
 
 This environment is built on the [verifiers](https://github.com/PrimeIntellect-ai/verifiers) v1 API. Local clone at `/Users/varun/Projects/verifiers/`.
@@ -41,19 +43,7 @@ pyproject.toml           # package config, harness = bash_edit
 ## Key design decisions
 
 - **Harness**: `bash_edit` — agent has full shell + file editing + our MCP tools
-- **Submission budget**: configurable `max_submissions` (default 10) — the agent's compute budget
+- **Submission budget**: Equal to the agent's rollout time `T` 
 - **State → info**: `finalize()` copies structured run data from transient state into `trace.info` for persistence in `results.jsonl`
 - **Data**: FineWeb tokenized with SentencePiece (vocab_size=4096), 50 train shards (~5B tokens) + 1 val shard at `/data/sp4096/` on Modal
 
-## Commands
-
-```bash
-# Test import
-.venv/bin/python -c "from nanogpt_speedrun import NanoGPTSpeedrunTaskset; print('OK')"
-
-# Run eval (uses bash_edit harness by default via pyproject.toml)
-uv run vf-eval nanogpt-speedrun
-
-# Install verifiers from local source
-uv pip install -e /Users/varun/Projects/verifiers/ --force-reinstall --no-deps
-```
