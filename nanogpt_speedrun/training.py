@@ -5,12 +5,12 @@ verifiers v1 `Runtime` abstraction, ships the agent's `train.py` PLUS our truste
 `frozen_runner.py`, launches it under `torchrun`, reads back the trusted `(loss, time)`,
 and tears the box down. It is backend-agnostic: it works with any `RuntimeConfig`
 (modal / prime / docker / subprocess), so there are no Modal-specific imports at module
-scope (§7 of PLAN.md).
+scope.
 
 This is the path used by the baseline e2e gate, by the agent's `run` tool, and by the
 authoritative `verify` re-run — get it right once.
 
-Trust model (PLAN §2, §7): the agent's `code` is only ever written as `train.py`. We ALWAYS
+Trust model: the agent's `code` is only ever written as `train.py`. We ALWAYS
 ship OUR `frozen_runner.py` alongside it — that is the trust anchor. `train.py` imports
 `frozen_runner`, which owns the timer + `validate()` and, on `finish()`, writes the trusted
 ``result.json = {"final_val_loss": <float>, "wall_time": <float>}`` in the run's CWD. After the
@@ -49,7 +49,7 @@ FROZEN_RUNNER_FILENAME = "frozen_runner.py"
 FROZEN_OPTIMIZER_FILENAME = "frozen_optimizer.py"
 
 # The combined stdout+stderr log the DETACHED training process streams to, in the box workspace.
-# This IS the run's `log.txt` (PLAN §6): the self-printed source header, the runner's strict step
+# This IS the run's `log.txt`: the self-printed source header, the runner's strict step
 # lines, and any agent free-form prints, in one self-contained human record. We launch training via
 # ``run_background(..., LOG_FILENAME)`` and poll THIS file from the host so that partial output
 # survives a timeout/crash — ``runtime.run()`` would instead buffer everything in the box and hand
@@ -70,7 +70,7 @@ _POLL_CALL_TIMEOUT = 60.0
 def _frozen_runner_source() -> bytes:
     """Read OUR trusted `frozen_runner.py` source to ship it into the run's workdir.
 
-    This is the TRUST ANCHOR (§2): we always ship our own frozen runner, regardless of the
+    This is the TRUST ANCHOR: we always ship our own frozen runner, regardless of the
     agent's `code`. Read via `importlib.resources` from the installed `nanogpt_speedrun` package
     so it works from any cwd and does NOT import the module body (i.e. no torch import here).
     """
@@ -144,7 +144,7 @@ def _job_env(*, n_steps: int | None, lr_mult: float | None, env: dict | None,
     recovered log lags far behind the run). TRAIN_STEPS (from `n_steps`) and LR_MULT (from
     `lr_mult`) take precedence over `env` — they are the RUNNER-controlled knobs (short smoke runs;
     the Track B sweep multiplier the agent can't set). CODE_SHA256 / RUN_ID are the record-provenance
-    the frozen runner bakes into ``result.json`` (PLAN §6) — computed by the tool, not the agent, so
+    the frozen runner bakes into ``result.json`` — computed by the tool, not the agent, so
     the run record's code identity comes from what WE shipped (like LR_MULT, the agent can't set it).
     """
     run_env: dict[str, str] = dict(env or {})
@@ -195,7 +195,7 @@ async def _run_job_on_box(
         """Path of `name` inside this job's workdir (the bare name at the box root when workdir='')."""
         return f"{workdir}/{name}" if workdir else name
 
-    # Record provenance (PLAN §6): the run record's code identity is the sha256 of the code WE
+    # Record provenance: the run record's code identity is the sha256 of the code WE
     # shipped (re-derived host-side, not trusted off the box), plus a unique run id (the ledger key).
     # Both are injected into the env the frozen runner reads at `finish()` — the agent never sets them.
     code_sha256 = hashlib.sha256(code.encode()).hexdigest()
@@ -205,7 +205,7 @@ async def _run_job_on_box(
 
     # Ship the agent's code as train.py AND our trusted frozen modules beside it, all under the
     # job's workdir. The agent's `code` is ONLY ever train.py; the frozen modules are always OURS
-    # (the trust anchor, §2). `runtime.write` creates the parent dir (both modal + subprocess).
+    # (the trust anchor). `runtime.write` creates the parent dir (both modal + subprocess).
     await runtime.write(_p("train.py"), code.encode())
     await runtime.write(_p(FROZEN_RUNNER_FILENAME), _frozen_runner_source())
     await runtime.write(_p(FROZEN_OPTIMIZER_FILENAME), _frozen_optimizer_source())
@@ -321,7 +321,7 @@ async def run_training_job(
     down on every path. `run_sweep` is the sibling that keeps ONE box warm across N LR points.
 
     Ships OUR `frozen_runner.py` (+ `frozen_optimizer.py`) next to the agent's `train.py` (the trust
-    anchor, §2), launches torchrun **detached**, and polls that log + a completion sentinel from the
+    anchor), launches torchrun **detached**, and polls that log + a completion sentinel from the
     host. On completion OR the internal `timeout`, it recovers the FULL log and the trusted
     `result.json` BEFORE tearing the box down — so a run that overruns or crashes still yields its
     partial logs (which the old buffer-and-return-on-clean-exit path silently dropped).
@@ -400,7 +400,7 @@ async def run_sweep(
     log_tail_bytes: int = 65536,
     on_point=None,
 ) -> list[tuple[float, float | None, float | None, str]]:
-    """Run `code` at each LR multiplier on ONE WARM box — the Track B sweep driver (PLAN §3, ROADMAP P3).
+    """Run `code` at each LR multiplier on ONE WARM box — the Track B sweep driver (ROADMAP P3).
 
     Provisions a SINGLE box and runs the agent's architecture once per LR multiplier, each point in
     its own subdir. torch's on-disk inductor cache (`/tmp/torchinductor_*`, shared across processes
@@ -468,7 +468,7 @@ async def run_sweep(
         await runtime.stop()
 
 
-# ─── The agent surface: run() — one grid point on a WARM box, ledgered (PLAN §6/§7) ───────────────
+# ─── The agent surface: run() — one grid point on a WARM box, ledgered ───────────────
 
 # Mirror of ``frozen_optimizer.TRAIN_STEPS`` / ``submit.N_STEPS_EXPECTED`` (=1000): the frozen step
 # budget a successful record carries when the caller didn't override ``n_steps`` (``frozen_runner``
@@ -480,7 +480,7 @@ DEFAULT_TRAIN_STEPS = 1000
 
 def _authoritative_provenance(run_id: str, lr_mult: float, n_steps: int,
                               code_sha256: str) -> dict:
-    """The record fields the TOOL controls — never trusted off the box (PLAN §6).
+    """The record fields the TOOL controls — never trusted off the box.
 
     The ledger key (``run_id``), the runner-injected multiplier (``lr_mult``), the frozen step
     budget (``n_steps``), and the code identity (``code_sha256``) are all known host-side, so
@@ -499,7 +499,7 @@ def _authoritative_provenance(run_id: str, lr_mult: float, n_steps: int,
 
 
 async def _read_full_result(runtime, workdir: str) -> dict | None:
-    """Read the FULL ``result.json`` dict from the job's workdir (the enriched §6 record).
+    """Read the FULL ``result.json`` dict from the job's workdir (the enriched record).
 
     Unlike ``_parse_result_json`` (which collapses to ``(loss, wall)`` for the fresh-box SSOT),
     this returns EVERY field ``submit_bundle`` needs (``final_val_loss`` / ``training_time`` /
@@ -530,13 +530,13 @@ async def run(
     log_path: str | Path | None = None,
     log_tail_bytes: int = 65536,
 ) -> tuple[dict, str]:
-    """Run ONE grid point on an already-started (WARM) runtime and ledger its full §6 run record.
+    """Run ONE grid point on an already-started (WARM) runtime and ledger its full run record.
 
-    This is the agent-surface iteration primitive (PLAN §6/§7, ROADMAP Phase 4): the engine behind
+    This is the agent-surface iteration primitive (ROADMAP Phase 4): the engine behind
     the eventual ``run(code, lr_mult)`` tool AND the Test-2 mock-agent driver — built as a plain
     function so BOTH drive the IDENTICAL path in the IDENTICAL placement (no ops-path drift). It runs
     ``code`` as ``train.py`` once, via the inner SSOT ``_run_job_on_box``, under ``runs/<run_id>/`` —
-    which IS PLAN §6's per-run directory, so the run's ``train.py`` / frozen modules / ``log.txt`` /
+    which IS the per-run directory, so the run's ``train.py`` / frozen modules / ``log.txt`` /
     ``result.json`` all land there and sequential runs on the warm box never read each other's stale
     outputs. It then reads back the FULL enriched ``result.json`` (not the ``(loss, wall)`` collapse),
     stamps the host-authoritative provenance over it (``_authoritative_provenance``), writes the
@@ -546,7 +546,7 @@ async def run(
     the warm box is provisioned once and reused across the sweep) and owns the ``ledger`` mapping
     (env-side ``SpeedrunState`` for the tool; a plain dict for the mock driver). ``run()`` writes
     exactly ONE entry into it — this is what makes every tool-launched run submittable and
-    bash-launched runs not (PLAN §6: ``$LR_MULT`` / ``$RUN_ID`` stay runner-injected).
+    bash-launched runs not (``$LR_MULT`` / ``$RUN_ID`` stay runner-injected).
 
     A crash / timeout before ``finish()`` (no ``result.json``) yields a SYNTHESIZED record with
     ``final_val_loss=None`` so the point stays SCORABLE — ``submit_bundle`` clips it to the divergence
@@ -566,7 +566,7 @@ async def run(
         env / setup_cmd / timeout / poll_interval / log_path / log_tail_bytes: as ``_run_job_on_box``.
 
     Returns:
-        ``(record, logs)`` — the ledgered §6 record dict (host-authoritative provenance + the
+        ``(record, logs)`` — the ledgered record dict (host-authoritative provenance + the
         box-measured ``final_val_loss`` / ``training_time`` / ``wall_time`` / timestamps, or nulls
         on a crash) and the recovered combined log (untrusted agent feedback).
     """

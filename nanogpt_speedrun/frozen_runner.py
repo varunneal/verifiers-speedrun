@@ -1,14 +1,12 @@
-"""Frozen runner for the nanogpt-speedrun validation contract (PLAN.md §2, §5).
+"""Frozen runner for the nanogpt-speedrun validation contract.
 
-This module is the FROZEN side of the run. On the official re-run WE control it (`verify`),
-so its timer and `validate()` are trustworthy regardless of what the agent's `train.py` does.
-The agent's `train.py` `import`s this module and calls into it:
+This is the frozen runner your `train.py` imports and calls into:
 
-    - ``get_train_loader(...)`` — the train-ONLY data stream (the agent never receives the val set).
+    - ``get_train_loader(...)`` — the train-ONLY data stream (you never receive the val set).
     - ``validate(model, ...)``  — loads the held-out val set INTERNALLY, computes the CE itself
-                                  from ``model(inputs) -> logits`` (the val targets never enter the
-                                  caller's namespace).
-    - ``finish(model, ...)``    — the agent's explicit "I'm done; score this model": final
+                                  from ``model(inputs) -> logits`` (the val targets never enter your
+                                  namespace).
+    - ``finish(model, ...)``    — your explicit "I'm done; score this model": final
                                   validate, stop the clock, emit the trusted result.
 
 Design invariants:
@@ -17,7 +15,7 @@ Design invariants:
     emission) unit-testable on CPU with no running process group.
   * The official clock starts at IMPORT (module-level ``t0``). ``finish()`` stops it, so the
     measured wall-time is the whole import -> finish bracket, which INCLUDES torch.compile,
-    training, and validation (PLAN §5 — "time the script, not the infrastructure").
+    training, and validation ("time the script, not the infrastructure").
 """
 
 from __future__ import annotations
@@ -37,7 +35,7 @@ import torch.distributed as dist
 # ─── Official clock ────────────────────────────────────────────────────────────
 # The clock starts the instant this module is imported. Because `train.py` imports
 # frozen_runner near the top, this brackets essentially the entire script (compile +
-# training + validation), matching PLAN §5. `finish()` reads it to stop the clock.
+# training + validation). `finish()` reads it to stop the clock.
 t0 = time.perf_counter()
 # Wall-clock epoch at import (for the result.json `started_at` timestamp — `t0` is monotonic and
 # not convertible to a calendar time). `finished_at` is stamped at `finish()`.
@@ -50,19 +48,18 @@ _RANK = int(os.environ.get("RANK", "0"))
 VOCAB_SIZE = 4096
 SEQ_LEN = 1024
 VAL_TOKENS = 20 * 524288  # held-out validation tokens; the official-loss denominator
-# Val batch is chunked over sequences to bound vocab*seq*batch memory. 64 == baseline's MBS,
-# so `validate()` sums the CE in the exact same chunk boundaries/order as baseline.validate()
-# → numerically identical reduction.
+# Val batch is chunked over sequences to bound vocab*seq*batch memory. `validate()` sums the CE
+# over these fixed chunk boundaries, in order, for a stable reduction.
 VAL_CHUNK_SEQS = 64
 
-# Data patterns/locations. The train loader ONLY ever globs the train pattern (the agent never
-# sees the val set); the val pattern is used solely by the internal val loader.
+# Data patterns/locations. The train loader ONLY ever globs the train pattern (you never
+# see the val set); the val pattern is used solely by the internal val loader.
 TRAIN_SHARD_PATTERN = "fineweb_train_*.bin"
 VAL_SHARD_PATTERN = "fineweb_val_*.bin"
 DATA_DIRS = ("/data/sp4096", "/data")
 
-# The trusted, machine-readable result file. P1.c's SSOT reads THIS (not stdout) to obtain the
-# official (loss, time) — it replaces the throwaway stdout parsing scaffold from P0.b.
+# The trusted, machine-readable result file. `submit` reads THIS (not stdout) to obtain the
+# official (loss, time).
 RESULT_FILENAME = "result.json"
 
 # Cached held-out val batch (loaded once, on first validate; never handed to the caller).
@@ -81,7 +78,7 @@ def load_data_shard(file: Path) -> torch.Tensor:
         f.seek(256 * 4)
         # numpy-free read: readinto a bytearray (a writable buffer), NOT tensor.numpy() — the
         # torch-only training image has no numpy, and `tensor.numpy()` requires it. torch.frombuffer
-        # then wraps the same bytes (no copy) as a uint16 tensor — identical tokens to the old path.
+        # then wraps the same bytes (no copy) as a uint16 tensor.
         buf = bytearray(2 * num_tokens)
         nbytes = f.readinto(buf)
         assert nbytes == 2 * num_tokens
@@ -91,8 +88,8 @@ def load_data_shard(file: Path) -> torch.Tensor:
 def _find_shards(pattern: str, data_dirs=DATA_DIRS) -> list[Path]:
     """Return the sorted shards matching `pattern`, trying each data dir in order.
 
-    Mirrors baseline's "glob /data/sp4096, fall back to /data" behaviour. `data_dirs` is a
-    parameter purely so unit tests can point it at a tmp dir of fake .bin files.
+    Globs /data/sp4096, falling back to /data. `data_dirs` is a parameter purely so unit tests
+    can point it at a tmp dir of fake .bin files.
     """
     for d in data_dirs:
         files = sorted(Path(d).glob(pattern))
@@ -103,7 +100,7 @@ def _find_shards(pattern: str, data_dirs=DATA_DIRS) -> list[Path]:
 
 def _data_generator(pattern: str, batch_size: int, seq_len: int, *,
                     device, world_size: int, rank: int, loop: bool = False):
-    """Byte-for-byte port of baseline.distributed_data_generator (sharding math preserved).
+    """Distributed data generator over the shards matching `pattern`.
 
     Yields ``(inputs, targets)`` of shape ``(-1, seq_len)`` for the calling rank's shard.
     Kept private so both the (public) train loader and the (internal) val loader share the
@@ -135,9 +132,8 @@ def get_train_loader(batch_size: int, seq_len: int = SEQ_LEN, *,
     """The TRAIN-ONLY data stream handed to `train.py`.
 
     Generator yielding ``(inputs, targets)`` drawn ONLY from ``fineweb_train_*.bin``. The pattern
-    is hardcoded to the train shards here, so the agent's script can never obtain the val set via
-    this loader — the held-out val data is loaded internally by ``validate()`` only. Sharding math
-    is identical to baseline's ``distributed_data_generator`` (same ``local_batch_size`` split).
+    is hardcoded to the train shards here, so your script can never obtain the val set via this
+    loader — the held-out val data is loaded internally by ``validate()`` only.
     """
     return _data_generator(
         TRAIN_SHARD_PATTERN, batch_size, seq_len,
@@ -146,8 +142,7 @@ def get_train_loader(batch_size: int, seq_len: int = SEQ_LEN, *,
 
 
 def _load_val_batch(*, device, world_size: int, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw the single held-out val batch (VAL_TOKENS) — mirrors baseline's
-    ``next(distributed_data_generator("fineweb_val_*.bin", VAL_TOKENS))``."""
+    """Draw the single held-out val batch (VAL_TOKENS) from ``fineweb_val_*.bin``."""
     gen = _data_generator(
         VAL_SHARD_PATTERN, VAL_TOKENS, SEQ_LEN,
         device=device, world_size=world_size, rank=rank, loop=False,
@@ -166,10 +161,10 @@ def _get_val_batch(*, device, world_size: int, rank: int) -> tuple[torch.Tensor,
 # ─── Cross-entropy (the val loss the frozen runner owns) ───────────────────────
 
 def cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    """Summed token cross-entropy for one (micro)batch of logits — the loss reduction WE own.
+    """Summed token cross-entropy for one (micro)batch of logits — the loss reduction the runner owns.
 
-    Identical math to baseline's in-forward CE: ``F.cross_entropy(logits.view(numel, -1),
-    targets.view(-1), reduction="sum")``. Pure (no cuda/dist) → unit-testable on CPU.
+    Computes ``F.cross_entropy(logits.view(numel, -1), targets.view(-1), reduction="sum")``.
+    Pure (no cuda/dist) → unit-testable on CPU.
     """
     return F.cross_entropy(
         logits.reshape(targets.numel(), -1), targets.reshape(-1), reduction="sum"
@@ -198,13 +193,13 @@ def chunked_cross_entropy_sum(logits: torch.Tensor, targets: torch.Tensor,
 # ─── Validation (frozen; owns the val CE and val targets) ──────────────────────
 
 def should_validate(step: int, total_steps: int) -> bool:
-    """Runner-owned periodic-validation cadence for the agent's FEEDBACK (PLAN §5).
+    """Runner-owned periodic-validation cadence for your FEEDBACK.
 
     Validate more often near the end, where the LR cooldown makes the loss move fast: every 125
     steps through the first 90% of training, every 25 thereafter, and always on the final step.
     This is only the feedback cadence — the SCORED validation is separate: `finish()` runs it once
-    at the very end regardless. Moving this out of `train.py` keeps the cadence (and thus how often
-    the loss is read) frozen-side rather than agent-controlled.
+    at the very end regardless. The cadence lives frozen-side rather than caller-controlled, so how
+    often the loss is read stays fixed.
     """
     freq = 125 if step / total_steps < 0.9 else 25
     return step % freq == 0 or step == total_steps
@@ -218,9 +213,8 @@ def validate(model, *, device, world_size: int) -> float:
     computes the cross-entropy ITSELF (chunked over the batch), all_reduce-SUMs the loss across
     ranks, and returns ``loss_sum / VAL_TOKENS``. Restores the model's prior train/eval mode.
 
-    Numerically identical to baseline.validate()'s reduction: same VAL_CHUNK_SEQS(=MBS) chunking,
-    same ``F.cross_entropy(reduction="sum")`` accumulation order, same ``all_reduce`` SUM, same
-    ``/ VAL_TOKENS`` denominator.
+    The reduction: VAL_CHUNK_SEQS chunking, ``F.cross_entropy(reduction="sum")`` accumulation,
+    ``all_reduce`` SUM across ranks, ``/ VAL_TOKENS`` denominator.
     """
     # rank is read from the (already-initialized) process group rather than passed, so the
     # signature stays `(model, *, device, world_size)`. Falls back to 0 with no dist (e.g. tests).
@@ -244,19 +238,19 @@ def validate(model, *, device, world_size: int) -> float:
     return val_loss
 
 
-# ─── Human log line (runner-formatted; PLAN §6) ────────────────────────────────
+# ─── Human log line (runner-formatted) ─────────────────────────────────────────
 # The log is the submission substrate: a self-contained, human-readable record whose STRUCTURED
-# lines the runner owns (the agent formats nothing). The agent's own free-form prints interleave
-# and are harmless — the authoritative numbers live in `result.json`, never in a scrape of the log.
+# lines the runner owns (you format nothing). Your own free-form prints interleave and are
+# harmless — the authoritative numbers live in `result.json`, never in a scrape of the log.
 
 
 def log_val(step: int, total_steps: int, val_loss: float, training_time: float) -> str:
     """Print ONE runner-formatted validation line (modded-nanoGPT style) and return it.
 
     Format: ``step:{step}/{total} val_loss:{loss:.4f} train_time:{ms}ms`` — a strict, distinctive
-    signature so it stays cleanly separable from the agent's own free-form prints (a future log
-    reader can pick these lines out and ignore everything else). `training_time` is in SECONDS (the
-    §5 honor-system quantity); logged as integer milliseconds. Feedback only — the scored numbers
+    signature so it stays cleanly separable from your own free-form prints (a future log reader
+    can pick these lines out and ignore everything else). `training_time` is in SECONDS (the
+    honor-system quantity); logged as integer milliseconds. Feedback only — the scored numbers
     come from `result.json`, never from parsing this line.
     """
     line = (
@@ -271,8 +265,8 @@ def log_val(step: int, total_steps: int, val_loss: float, training_time: float) 
 def emit_source_header(path: str | None = None) -> str:
     """Print the training script's own source as the HEAD of the log (modded-nanoGPT style).
 
-    Makes each log SELF-CONTAINED (PLAN §6: "you submit logs; the logs contain the code"): the exact
-    code that produced the run is the first thing in the log, so a future `verify` can re-run exactly
+    Makes each log SELF-CONTAINED ("you submit logs; the logs contain the code"): the exact code
+    that produced the run is the first thing in the log, so a future `verify` can re-run exactly
     what the log documents. Reads `path` (default the torchrun entrypoint ``sys.argv[0]``), prints it
     followed by a ``=``-line separator, and returns what it printed. Best-effort — unreadable source
     degrades to a short note rather than raising.
@@ -301,7 +295,7 @@ def _should_emit_source_header() -> bool:
         return False
 
 
-# ─── Result emission (the trusted machine-readable record; PLAN §6) ────────────
+# ─── Result emission (the trusted machine-readable record) ─────────────────────
 
 def _iso(epoch: float) -> str:
     """UTC ISO-8601 timestamp for an epoch seconds value."""
@@ -322,13 +316,13 @@ def build_result(final_val_loss: float, wall_time: float, *, training_time: floa
                  run_id: str | None = None, lr_mult: float | None = None,
                  n_steps: int | None = None, code_sha256: str | None = None,
                  started_at: str | None = None, finished_at: str | None = None) -> dict:
-    """Assemble the enriched run record (PLAN §6).
+    """Assemble the enriched run record.
 
-    Runner-injected fields default from the env the SSOT set (`RUN_ID`, `LR_MULT`, `TRAIN_STEPS`,
-    `CODE_SHA256`) so the agent formats nothing; explicit args override (tests / callers).
+    Runner-injected fields default from the env (`RUN_ID`, `LR_MULT`, `TRAIN_STEPS`,
+    `CODE_SHA256`) so you format nothing; explicit args override (tests / callers).
     `code_sha256` falls back to hashing the entrypoint when the tool didn't inject it. `final_val_loss`
-    and `wall_time` are the runner-MEASURED (trusted) scalars; `training_time` is the agent-reported
-    §5 honor-system quantity. Pure (no cuda/dist) → unit-testable.
+    and `wall_time` are the runner-MEASURED (trusted) scalars; `training_time` is the caller-reported
+    honor-system quantity. Pure (no cuda/dist) → unit-testable.
     """
     if run_id is None:
         run_id = os.environ.get("RUN_ID", "")
@@ -353,7 +347,7 @@ def build_result(final_val_loss: float, wall_time: float, *, training_time: floa
 
 def write_result(final_val_loss: float, wall_time: float,
                  path: str | Path = RESULT_FILENAME, **fields) -> dict:
-    """Write the trusted, enriched ``result.json`` (PLAN §6) and return the dict written.
+    """Write the trusted, enriched ``result.json`` and return the dict written.
 
     The record is what `submit` parses (`json.load`, never a stdout scrape). `**fields`
     (training_time / run_id / lr_mult / n_steps / code_sha256 / timestamps) pass through to
@@ -368,7 +362,7 @@ def emit_result(final_val_loss: float, wall_time: float,
                 path: str | Path = RESULT_FILENAME, **fields) -> dict:
     """Emit the official record: the trusted ``result.json`` PLUS legacy stdout markers.
 
-    ``result.json`` is what the SSOT trusts. The ``FINAL_VAL_LOSS:`` / ``WALL_TIME:`` prints are
+    ``result.json`` is the trusted record. The ``FINAL_VAL_LOSS:`` / ``WALL_TIME:`` prints are
     belt-and-suspenders for human logs and the legacy stdout scraper (keep the exact marker format).
     """
     result = write_result(final_val_loss, wall_time, path, **fields)
@@ -381,16 +375,16 @@ def emit_result(final_val_loss: float, wall_time: float,
 
 def finish(model, *, device, world_size: int, rank: int,
            training_time: float | None = None) -> tuple[float, float]:
-    """The agent's explicit "I'm done; score this model" call.
+    """Your explicit "I'm done; score this model" call.
 
     All ranks must call this (``validate`` runs a collective all_reduce). It barriers, runs a final
     ``validate(model)``, stops the official clock (``wall = perf_counter() - t0`` — the import->finish
-    bracket, INCLUDING compile/training/validation per PLAN §5), and — on rank 0 only — EMITs the
+    bracket, INCLUDING compile/training/validation), and — on rank 0 only — EMITs the
     enriched ``result.json`` record (+ legacy stdout markers). Returns ``(final_val_loss, wall_time)``.
 
-    `training_time` is the caller's honor-system §5 training-time (compile/val excluded); passed in
-    because the agent measures it (the runner only owns the official `wall_time`). Recorded into
-    ``result.json`` for the submission bundle (PLAN §6); ``None`` if the caller didn't track it.
+    `training_time` is the caller's honor-system training-time (compile/val excluded); passed in
+    because you measure it (the runner only owns the official `wall_time`). Recorded into
+    ``result.json`` for the submission bundle; ``None`` if the caller didn't track it.
     """
     if world_size > 1:
         dist.barrier()
@@ -401,7 +395,7 @@ def finish(model, *, device, world_size: int, rank: int,
     return final_val_loss, wall_time
 
 
-# ─── Self-print the source at import (modded-nanoGPT style; PLAN §6) ────────────
+# ─── Self-print the source at import (modded-nanoGPT style) ─────────────────────
 # For a real tool-launched run this fires the instant `train.py` does `import frozen_runner`, so the
 # script's own source is the FIRST thing in the log — making the log a self-contained submission.
 # Gated (rank 0 · tool-injected RUN_ID · entrypoint named train.py) so it never fires under pytest.

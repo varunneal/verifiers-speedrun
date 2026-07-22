@@ -1,4 +1,4 @@
-"""Single source of truth for the training container image (PLAN §11 "Image reference & preflight").
+"""Single source of truth for the training container image ("Image reference & preflight").
 
 Every consumer — the baseline run, the sweep, `verify`, the taskset — imports the image reference
 FROM HERE, pinned by immutable content **digest** rather than a mutable tag. Modal caches

@@ -1,13 +1,13 @@
 """nanogpt-speedrun (Track B) — an LLM speedruns an architecture's learning-rate robustness.
 
-The agent iterates on a GPT architecture (optimizer / init / LR / budget frozen — PLAN §3), runs it
+The agent iterates on a GPT architecture (optimizer / init / LR / budget frozen), runs it
 across a fixed LR-multiplier grid, and submits the bundle; the env scores the **AUC** of the
 LR-sensitivity curve (lower = better + more LR-robust). This wires the already-GPU-validated surface
 (`training.run` + `submit.submit_bundle`, Test 2) into a verifiers v1 rollout: a colocated
 `SpeedrunToolset` gives the agent `run`/`submit`, and the taskset owns the reward (−AUC), the stop
 (budget exhausted OR submitted), and `finalize` (mirror the AUC/curve/ledger into `trace.info`).
 
-Run under the bash_edit harness on a GPU box (PLAN §7):
+Run under the bash_edit harness on a GPU box:
     uv run eval nanogpt-speedrun -n 1 --harness.id bash_edit \\
         --harness.runtime.type modal --harness.runtime.gpu H100
 """
@@ -18,6 +18,7 @@ from pathlib import Path
 import verifiers.v1 as vf
 
 from .auc import DIVERGENCE_CEIL, VOCAB_SIZE
+from .image import TRAINING_IMAGE
 from .prompts import SYSTEM_PROMPT, TASK_PROMPT
 from .servers.speedrun import SpeedrunToolset, SpeedrunToolsetConfig
 from .state import SpeedrunState
@@ -44,7 +45,7 @@ class NanoGPTSpeedrunConfig(vf.TasksetConfig):
     """How many (identical) task instances to emit — replicas for RL group rewards; 1 for a POC eval."""
 
     budget_seconds: float = 12600.0
-    """The wall-clock research budget `T` (PLAN §11) — the `@stop` backstop. Default ~3.5h comfortably
+    """The wall-clock research budget `T` — the `@stop` backstop. Default ~3.5h comfortably
     fits one full 1000-step grid (~2h) plus exploration; the NORMAL terminator is stop-on-submit. At a
     reduced `n_steps` (POC-cost lever) set this smaller. (This is the belt in the belt-and-suspenders
     stop; a submission ends the session first.)"""
@@ -59,9 +60,26 @@ class NanoGPTSpeedrunConfig(vf.TasksetConfig):
     budget math (per-run / per-grid minutes) from this — per-step so it recomputes when n_steps or the
     grid changes, instead of hardcoding derived minutes that drift."""
 
+    # ── Prompt benchmark descriptors (swappable, so no hardcoded literals in the prompt) ──
+    hardware: str = "1×H100"
+    """Human descriptor of the run hardware, rendered into the prompt's benchmark line (e.g. "8×H100")."""
+
+    seq_len: int = 1024
+    """Sequence length rendered into the prompt. Mirrors the frozen SEQ_LEN in the contract
+    (frozen_runner / train.py) — descriptive, keep in sync if that constant changes."""
+
+    model_params: str = "~90M"
+    """Human descriptor of the reference model size, rendered into the prompt. Not derived (would need
+    to instantiate the model), so update it if the reference arch's parameter count changes."""
+
     tools: SpeedrunToolsetConfig = SpeedrunToolsetConfig(colocated=True)
     """The Track-B toolset config — also the SSOT for the grid / step budget / per-run cap the prompt
     renders from (no duplicated constants on the taskset)."""
+
+    live_log_path: str = "runs/current.log"
+    """Live-monitoring tap (a): the box-side path each `run` mirrors its training-log tail to, injected
+    into the toolset (like `budget_seconds`) so an operator can `modal container exec <box> -- tail -F
+    <path>` to watch a run in flight (full append-only log: `runs/<run_id>/log.txt`). ``""`` disables it."""
 
 
 class NanoGPTSpeedrunTaskset(
@@ -81,6 +99,9 @@ class NanoGPTSpeedrunTaskset(
             n_steps=tc.n_steps,
             vocab=VOCAB_SIZE,
             divergence_ceil=DIVERGENCE_CEIL,
+            hardware=self.config.hardware,
+            seq_len=self.config.seq_len,
+            model_params=self.config.model_params,
             cap_minutes=tc.cap_seconds / 60.0,
             budget_minutes=self.config.budget_seconds / 60.0,
             run_minutes=run_seconds / 60.0,
@@ -92,16 +113,24 @@ class NanoGPTSpeedrunTaskset(
         )
         task_prompt = TASK_PROMPT.format(grid=grid_str, n_steps=tc.n_steps)
         return [
-            NanoGPTSpeedrunTask(idx=i, prompt=task_prompt, system_prompt=system_prompt)
+            # image pins the harness Modal box to the training image (torch + /data baked). Without it,
+            # resolve_runtime_config leaves the box on Modal's default python:3.11-slim and on-box training
+            # has no torch; it also enforces a container harness (not subprocess). SSOT = image.py.
+            NanoGPTSpeedrunTask(
+                idx=i, prompt=task_prompt, system_prompt=system_prompt, image=TRAINING_IMAGE
+            )
             for i in range(self.config.num_tasks)
         ]
 
     def tools(self, task: NanoGPTSpeedrunTask) -> list[vf.Toolset]:
-        # Propagate the research budget into the toolset so the colocated `run`/`status` tools can
-        # surface remaining time. The taskset config stays the SSOT (the prompt renders from it too);
-        # the toolset just gets a copy of the one number it needs.
+        # Propagate the research budget + the live-log tap path into the toolset (the taskset config
+        # stays the SSOT — the prompt renders from it too; the toolset just gets copies of the values
+        # its colocated `run`/`status` tools need: remaining time, and where to mirror the live tail).
         cfg = self.config.tools.model_copy(
-            update={"budget_seconds": self.config.budget_seconds}
+            update={
+                "budget_seconds": self.config.budget_seconds,
+                "live_log_path": self.config.live_log_path,
+            }
         )
         return [SpeedrunToolset(cfg)]
 
@@ -114,7 +143,7 @@ class NanoGPTSpeedrunTaskset(
     async def finalize(
         self, task: NanoGPTSpeedrunTask, trace: vf.Trace, runtime: vf.Runtime
     ) -> None:
-        """Mirror the durable run/submission data into `trace.info` (state is transient — PLAN §8)."""
+        """Mirror the durable run/submission data into `trace.info` (state is transient)."""
         st = trace.state
         trace.info["runs"] = list(st.runs.values())
         trace.info["num_runs"] = len(st.runs)
@@ -128,9 +157,9 @@ class NanoGPTSpeedrunTaskset(
 
     @vf.stop
     async def budget_or_submitted(self, trace: vf.Trace) -> bool:
-        """End the rollout on a valid submission OR when the wall-clock research budget is exhausted
-        (PLAN §11). The clock is stamped lazily at the first check (≈ the agent's first turn), so
-        provisioning / queue time is excluded — matching §5's "time the work, not the infrastructure"."""
+        """End the rollout on a valid submission OR when the wall-clock research budget is exhausted.
+        The clock is stamped lazily at the first check (≈ the agent's first turn), so
+        provisioning / queue time is excluded — matching "time the work, not the infrastructure"."""
         st = trace.state
         if st.submitted:
             return True
@@ -143,7 +172,7 @@ class NanoGPTSpeedrunTaskset(
     @vf.reward(weight=1.0)
     async def neg_auc(self, trace: vf.Trace) -> float:
         """Track B reward = −AUC of the LR-sensitivity curve (lower AUC = better). No valid submission
-        scores the `no_submission_penalty` floor (PLAN §8; honor-system, no re-run gate in v1)."""
+        scores the `no_submission_penalty` floor (honor-system, no re-run gate in v1)."""
         auc = trace.state.best_auc
         if auc < 0:
             return -self.config.no_submission_penalty

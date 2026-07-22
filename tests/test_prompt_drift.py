@@ -89,3 +89,14 @@ def test_cap_and_steps_trace_to_config():
     sysp, usrp = _render()
     assert f"{tc.cap_seconds / 60:.0f}-minute per-run training-time cap" in sysp
     assert str(tc.n_steps) in sysp and str(tc.n_steps) in usrp
+
+
+def test_benchmark_descriptors_trace_to_config():
+    # hardware / sequence length / model size are config fields, not prose literals — swapping the
+    # config swaps the prompt (and the defaults don't linger).
+    default, _ = _render()
+    assert "1×H100" in default and "sequence length 1024" in default and "~90M" in default
+    changed, _ = _render(hardware="8×H100", seq_len=2048, model_params="~1.3B")
+    assert "8×H100" in changed and "sequence length 2048" in changed and "~1.3B" in changed
+    for stale in ("1×H100", "sequence length 1024", "~90M"):
+        assert stale not in changed

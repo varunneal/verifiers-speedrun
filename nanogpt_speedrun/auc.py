@@ -1,4 +1,4 @@
-"""Track B scoring: area under the LR-sensitivity curve (PLAN.md §3, ROADMAP Phase 3).
+"""Track B scoring: area under the LR-sensitivity curve (ROADMAP Phase 3).
 
 Track B measures an architecture's *learning-rate robustness*. We run the agent's architecture at
 a held-out grid of LR multipliers (each scaling ALL base LRs uniformly — the runner-injected
@@ -10,7 +10,7 @@ This module is pure math (no torch / asyncio / GPU) so the integral + the diverg
 trivially unit-testable. The sweep itself (running the points) lives in ``training.run_sweep``; this
 just turns its ``(lr_mult, loss)`` points into a score.
 
-Divergence policy (PLAN §3): at large multipliers a run blows up (e.g. 10× → embed LR 7.0 → NaN/inf
+Divergence policy: at large multipliers a run blows up (e.g. 10× → embed LR 7.0 → NaN/inf
 loss, or a CUDA crash → no result → ``loss=None``). Left as-is the integral would be undefined. We
 CLIP any non-finite / missing / above-ceiling loss to ``DIVERGENCE_CEIL = ln(vocab) ≈ 8.32`` — the
 loss of a uniform-random model (our measured step-0 val is 8.48, right at this scale) — so a diverged
@@ -26,7 +26,7 @@ import math
 VOCAB_SIZE = 4096
 
 # The divergence ceiling: the cross-entropy of a uniform-random model over the vocabulary, ln(V).
-# A diverged / crashed / missing point clips to this so the integral is finite (PLAN §3). ≈ 8.317
+# A diverged / crashed / missing point clips to this so the integral is finite. ≈ 8.317
 # for V=4096; the measured untrained step-0 val loss is ~8.48, i.e. this ceiling is the right scale.
 DIVERGENCE_CEIL = math.log(VOCAB_SIZE)
 

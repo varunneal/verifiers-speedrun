@@ -1,14 +1,14 @@
-"""Frozen optimizer / init / LR module for Track B (PLAN.md §3, §4).
+"""Frozen optimizer / init / LR module.
 
-Track B constrains the agent to *architecture* research: it may NOT touch the optimizer
+This module constrains you to *architecture* research: you may NOT touch the optimizer
 definitions, their hyperparameters, the base learning rates, the weight-init scheme/scale,
-or the compute budget (batch size + # of steps). This module owns all of those. The agent's
-`train.py` `import`s it and references its symbols; it must not redefine or shadow them
-(honor-system for now — AST checks + runtime attestation come later, PLAN §4).
+or the compute budget (batch size + # of steps). This module owns all of those. Your
+`train.py` `import`s it and references its symbols; you must not redefine or shadow them
+(honor-system for now — AST checks + runtime attestation come later).
 
-What the agent DOES still choose freely (its architecture-level degree of freedom): the
+What you DO still choose freely (your architecture-level degree of freedom): the
 *membership* — which parameters go to Muon vs AdamW. That is one binary choice per weight,
-expressed as the param lists the agent passes to `Muon(...)` / `AdamW(...)`. The reference
+expressed as the param lists you pass to `Muon(...)` / `AdamW(...)`. The reference
 `train.py` writes those lists explicitly, so introducing a new weight is a conscious "→ Muon"
 or "→ AdamW" decision, not something silently swept up by a shape filter.
 
@@ -16,7 +16,7 @@ Design invariants (mirrors frozen_runner.py):
   * Importable WITHOUT a GPU or torchrun. No cuda/dist calls at module scope; every collective
     is guarded inside a function. The pure config + init logic is unit-testable on CPU.
   * The LR multiplier is RUNNER-INJECTED: read once from ``$LR_MULT`` at import (the SSOT
-    ``run_training_job`` sets it per sweep point). The agent cannot set it — the base-LR
+    ``run_training_job`` sets it per sweep point). You cannot set it — the base-LR
     constants below are already pre-scaled by it, so referencing e.g. ``LR_EMBED`` yields the
     swept value directly. Default 1.0 reproduces the calibrated baseline (val loss 2.759).
 """
@@ -30,28 +30,28 @@ from torch import Tensor
 import torch.distributed as dist
 
 
-# ─── Runner-injected LR multiplier (Track B LR-sensitivity sweep) ──────────────
-# Read ONCE at import from the environment the SSOT (run_training_job) controls. The agent
-# never sets this; the base LRs below are pre-scaled by it. 1.0 == the calibrated 1× point.
+# ─── Runner-injected LR multiplier (LR-sensitivity sweep) ──────────────────────
+# Read ONCE at import from the environment the SSOT (run_training_job) controls. You
+# never set this; the base LRs below are pre-scaled by it. 1.0 == the calibrated 1× point.
 LR_MULT = float(os.environ.get("LR_MULT", "1.0"))
 
 
-# ─── Frozen compute budget (fixed tokens; PLAN §3) ─────────────────────────────
+# ─── Frozen compute budget (fixed tokens) ──────────────────────────────────────
 # Fixed # steps × fixed tokens/step == a fixed TOKEN budget. Both are frozen so "1000 steps"
 # is a coherent fixed-compute budget. TRAIN_STEPS stays env-overridable so the runner can set
-# short smoke runs; the frozen Track-B value is 1000 (the ~17-min 1×H100 baseline).
+# short smoke runs; the frozen value is 1000 (the ~17-min 1×H100 baseline).
 BATCH_SIZE = 8 * 64 * 1024  # tokens per step across all GPUs (frozen)
 TRAIN_STEPS = int(os.environ.get("TRAIN_STEPS", "1000"))
 
 # The one LR-schedule knob (steady ×1.0, then linear cooldown to 0 over the final fraction).
-# PLAN §3 leaves cooldown-fraction exposure open; DECISION: start FROZEN, revisit in Phase 3.
+# Frozen.
 COOLDOWN_FRAC = 0.7
 
 
 # ─── Frozen base learning rates (calibrated per-role; pre-scaled by the multiplier) ──
-# These are the baseline's per-parameter LRs (PLAN §3 "the base learning rate"). The single
+# These are the baseline's per-parameter LRs. The single
 # runner-injected LR_MULT scales ALL of them uniformly — that uniform scaling IS the swept
-# quantity whose AUC Track B scores. Referencing these already yields the swept value.
+# quantity whose AUC is scored. Referencing these already yields the swept value.
 LR_EMBED = 0.7 * LR_MULT
 LR_HEAD = 0.004 * LR_MULT
 LR_SCALAR = 0.015 * LR_MULT
@@ -107,7 +107,7 @@ def muon_step_stacked(grads: Tensor, momentums: Tensor, mu: float) -> tuple[Tens
 
 
 class Muon(torch.optim.Optimizer):
-    """Frozen batched-Muon optimizer for the 2D hidden matrices the agent routes here.
+    """Frozen batched-Muon optimizer for the 2D hidden matrices you route here.
 
     Identical update to the calibrated baseline. Unlike the earlier inline copy in train.py,
     this reads ``world_size``/``rank`` from the (already-initialized) process group INSIDE
@@ -169,10 +169,10 @@ class Muon(torch.optim.Optimizer):
                     dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
 
 
-# ─── AdamW factory (frozen hyperparameters; agent supplies the param groups) ────
+# ─── AdamW factory (frozen hyperparameters; you supply the param groups) ────────
 
 def AdamW(param_groups):
-    """Frozen AdamW: fixed betas / eps / weight_decay. The agent passes the param GROUPS —
+    """Frozen AdamW: fixed betas / eps / weight_decay. You pass the param GROUPS —
     ``[dict(params=[...], lr=LR_EMBED), ...]`` — choosing membership and using the frozen LRs
     above. ``fused`` follows CUDA availability (True on the real GPU run == the calibrated
     setup; False on CPU test boxes, which never run the reference trajectory).
@@ -186,7 +186,7 @@ def AdamW(param_groups):
     )
 
 
-# ─── Frozen weight init (scheme + scale; PLAN §3 — co-tuned with LR, so frozen) ─
+# ─── Frozen weight init (scheme + scale; co-tuned with LR, so frozen) ───────────
 
 def init_weights(model) -> None:
     """Frozen weight-init scheme + scale, applied in-place over ``model.named_parameters()``.
@@ -194,7 +194,7 @@ def init_weights(model) -> None:
     Identical to the calibrated baseline's init: ``*proj*`` weights zeroed (residual-branch
     zero-init), ``*embed*`` weights standard-normal, other weights normal with std
     ``sqrt(0.33)/sqrt(fan_in)``, biases zeroed, ``gains`` set to 1. Name-keyed so it applies to
-    whatever architecture the agent builds (params whose names don't match keep torch defaults).
+    whatever architecture you build (params whose names don't match keep torch defaults).
 
     Extending the arch: init keys on the NAME SUFFIX — any ``*.weight`` is initialized for you (a
     ``proj`` in the name → zeroed for a residual branch, ``embed`` → the large N(0,1), else → the
@@ -222,7 +222,7 @@ def init_weights(model) -> None:
 def lr_schedule(step: int) -> float:
     """The frozen per-step LR multiplier: steady ×1.0 for the first ``1 - COOLDOWN_FRAC`` of
     training, then linear decay to 0 over the final ``COOLDOWN_FRAC``. Scales the base LRs each
-    step (the agent applies it as ``group["lr"] = group["initial_lr"] * lr_schedule(step)``).
+    step (you apply it as ``group["lr"] = group["initial_lr"] * lr_schedule(step)``).
     """
     progress = step / TRAIN_STEPS
     if progress < 1 - COOLDOWN_FRAC:

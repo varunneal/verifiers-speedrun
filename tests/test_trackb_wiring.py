@@ -63,6 +63,34 @@ def test_run_tool_ledgers_record(tmp_path, monkeypatch):
     assert "run_id=r1" in summary and "2.70" in summary
 
 
+def test_run_tool_mirrors_live_log_when_configured(tmp_path, monkeypatch):
+    """Tap (a): with `live_log_path` set, `run` mirrors the box-side training-log tail to that path
+    each poll (so an operator can tail it in flight). status_misses=1 forces one poll iteration."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("ARCH_V1")
+    live = tmp_path / "live.log"
+    fake = FakeWarmRuntime(result_bytes=_full_result(loss=2.70, training_time=800.0),
+                           status_misses=1)
+    ts = _toolset(fake, live_log_path=str(live))
+
+    asyncio.run(ts.run_point(lr_mult=1.0, run_id="r1"))
+
+    assert live.exists() and live.read_text()  # the live tail was mirrored during the poll loop
+
+
+def test_run_tool_no_live_log_by_default(tmp_path, monkeypatch):
+    """Default (`live_log_path=""`) writes nothing to the fs — unit/manual runs stay side-effect-free."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "train.py").write_text("ARCH_V1")
+    fake = FakeWarmRuntime(result_bytes=_full_result(loss=2.70, training_time=800.0),
+                           status_misses=1)
+    ts = _toolset(fake)  # no live_log_path → tap disabled
+
+    asyncio.run(ts.run_point(lr_mult=1.0, run_id="r1"))
+
+    assert not any(p.name == "current.log" for p in tmp_path.rglob("*"))
+
+
 def test_run_tool_missing_entrypoint_errors(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # no train.py written
     ts = _toolset(FakeWarmRuntime())

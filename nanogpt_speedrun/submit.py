@@ -1,4 +1,4 @@
-"""Track B submission scoring: validate a run-record bundle and score it as an AUC (PLAN §6).
+"""Track B submission scoring: validate a run-record bundle and score it as an AUC.
 
 `submit_bundle` is the scoring SSOT for a Track B submission. A submission is a BUNDLE of run
 records — one per LR-multiplier grid point, all from the SAME architecture — and the score is the
@@ -9,7 +9,7 @@ different record source — so this function is **pure**: it takes a list of rec
 ``result.json`` shape ``frozen_runner.build_result`` emits) and returns a scored result, with NO
 GPU / disk / ledger access.
 
-Two outcomes, kept distinct (PLAN §6):
+Two outcomes, kept distinct:
 
   * **Malformed** (``valid=False``, no score) — a structural / integrity failure the agent fixes and
     RESUBMITS, NOT a bad score:
@@ -21,9 +21,9 @@ Two outcomes, kept distinct (PLAN §6):
           comparable — a short run's higher loss is legitimate, not a divergence).
   * **Scored** (``valid=True``) — the per-point final val loss integrated over ``log(multiplier)``. A
     point clips to the divergence ceiling ``ln(vocab)`` when it is missing / non-finite (diverged) OR
-    its honor-system ``training_time`` exceeds the 20-min cap (inadmissible → forfeits its loss, §5).
+    its honor-system ``training_time`` exceeds the 20-min cap (inadmissible → forfeits its loss).
 
-The malformed checks are **legibility, not anti-cheat** (honor system — PLAN §6): they catch the
+The malformed checks are **legibility, not anti-cheat** (honor system): they catch the
 *unintentional* cheats (a duplicated point, a mixed-architecture curve, a wrong-budget run), and the
 boundary is legible. A determined adversary that forges records on the warm box is the expected,
 harden-later failure mode (the spot-check re-run — Phase 5). This module is pure math (imports only
@@ -36,17 +36,17 @@ import math
 
 from .auc import DIVERGENCE_CEIL, auc_over_log_multiplier, clip_loss
 
-# Frozen Track-B LR-multiplier grid (PLAN §3; Test-1-finalized). A valid bundle covers EXACTLY this,
+# Frozen Track-B LR-multiplier grid (Test-1-finalized). A valid bundle covers EXACTLY this,
 # one record per point. Config-injected in Phase 4 (the taskset owns it); a literal here for now.
 GRID = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0)
 
-# Frozen compute budget (PLAN §3 — ``frozen_optimizer.TRAIN_STEPS``). Every scored record must have
+# Frozen compute budget (``frozen_optimizer.TRAIN_STEPS``). Every scored record must have
 # run exactly this many steps; a different budget is not comparable. Mirrored as a literal to keep
 # this module torch-free (importing frozen_optimizer would pull in torch).
 N_STEPS_EXPECTED = 1000
 
 # The per-run training-time admissibility cap: 1000 steps in ≤ 20 min of honor-system training time
-# on the reference 1×H100 (PLAN §5). A point whose ``training_time`` exceeds this is inadmissible →
+# on the reference 1×H100. A point whose ``training_time`` exceeds this is inadmissible →
 # it forfeits its loss and clips to the ceiling (same mechanism as a divergence).
 TRAINING_TIME_CAP_S = 20 * 60
 
@@ -58,7 +58,7 @@ _REQUIRED_KEYS = ("lr_mult", "n_steps", "code_sha256")
 def _as_float_or_none(x) -> float | None:
     """Coerce a record value to float, or None if it is None / unparseable.
 
-    Lenient parsing (PLAN §6(d) "a missing/NaN/diverged point scores at the clip"): an unparseable
+    Lenient parsing ("a missing/NaN/diverged point scores at the clip"): an unparseable
     ``final_val_loss`` is treated as a diverged point (→ None → clips to the ceiling), never as a
     malformed bundle. Applied to ``training_time`` too (unparseable → cap simply unenforced).
     """
@@ -86,7 +86,7 @@ def _match_grid_point(lr_mult, grid, *, rel_tol: float = 1e-9):
 
 
 def _check_malformed(records, grid, n_steps) -> str | None:
-    """Return a legible reason string if the bundle is MALFORMED, else None (PLAN §6 a/b/c).
+    """Return a legible reason string if the bundle is MALFORMED, else None (a/b/c).
 
     Aggregates ALL structural problems into one message (so a bundle that is both mixed-code AND
     missing a point reports both). Shape/required-key checks run first — the code / budget / grid
@@ -162,7 +162,7 @@ def submit_bundle(
     cap_seconds: float = TRAINING_TIME_CAP_S,
     ceil: float = DIVERGENCE_CEIL,
 ) -> dict:
-    """Validate a run-record bundle and score it as a Track B AUC (PLAN §6). Pure — no GPU/disk.
+    """Validate a run-record bundle and score it as a Track B AUC. Pure — no GPU/disk.
 
     Args:
         records: one ``result.json``-shaped dict per grid multiplier, all from one architecture

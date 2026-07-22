@@ -1,18 +1,18 @@
-"""Track-B MCP toolset — the agent's surface: `run` + `submit` (PLAN §7/§8, ROADMAP Phase 4).
+"""Track-B MCP toolset — the agent's surface: `run` + `submit` (ROADMAP Phase 4).
 
-Two tools, no `sweep` macro (the sweep loop is the agent's — PLAN §6): `run` trains the current
-`train.py` at one LR multiplier on the warm box and ledgers the runner-emitted §6 record; `submit`
+Two tools, no `sweep` macro (the sweep loop is the agent's): `run` trains the current
+`train.py` at one LR multiplier on the warm box and ledgers the runner-emitted record; `submit`
 scores a chosen full-grid bundle of those records into an AUC. Both are thin `@vf.tool` wrappers over
 the already-GPU-validated surface — `training.run` and `submit.submit_bundle` (Test 2 drove the
 IDENTICAL functions in the IDENTICAL on-box placement via a hand-written mock driver; this replaces
 that driver with the real toolset).
 
-Placement (PLAN §7): the toolset is **colocated** — it runs inside the harness's own GPU-box
+Placement: the toolset is **colocated** — it runs inside the harness's own GPU-box
 filesystem, so it can read the `train.py` the agent's bash/edit wrote. A `@vf.tool` gets no runtime
 handle, so `run` lazily creates its own on-box **`SubprocessRuntime`** (cached on `self`, started
 once, reused across all points so the box's inductor cache amortizes torch.compile to once) and hands
 it to `training.run`. Records land in `self.state.runs` (the env-side ledger); a bash-launched run
-creates no record and is not submittable ($LR_MULT / $RUN_ID stay runner-injected — PLAN §6).
+creates no record and is not submittable ($LR_MULT / $RUN_ID stay runner-injected).
 """
 
 import asyncio
@@ -31,12 +31,12 @@ class SpeedrunToolsetConfig(vf.ToolsetConfig):
 
     colocated: bool = True
     """Share the harness's GPU-box filesystem (so `run` can read the agent's `train.py`) — effectively
-    mandatory for this toolset (PLAN §7). Overrides `ToolsetConfig`'s `False` default."""
+    mandatory for this toolset. Overrides `ToolsetConfig`'s `False` default."""
 
     entrypoint: str = "train.py"
     """The file the agent edits and `run` trains — read fresh on every `run` call, so all grid points
     hash to the SAME `code_sha256` as long as the agent doesn't edit mid-sweep (a bundle must be
-    code-consistent — PLAN §6)."""
+    code-consistent)."""
 
     n_steps: int = N_STEPS_EXPECTED
     """The frozen Track-B step budget (1000). `submit` requires every record to carry this; a reduced
@@ -63,9 +63,16 @@ class SpeedrunToolsetConfig(vf.ToolsetConfig):
     """How much of the run's recovered log to surface back to the agent as feedback."""
 
     budget_seconds: float = 0.0
-    """The wall-clock research budget `T`, injected by the taskset (SSOT lives on `NanoGPTSpeedrunConfig`
-    — PLAN §11) so the colocated `run`/`status` tools can surface remaining time. ``0`` = not surfaced
+    """The wall-clock research budget `T`, injected by the taskset (SSOT lives on `NanoGPTSpeedrunConfig`)
+    so the colocated `run`/`status` tools can surface remaining time. ``0`` = not surfaced
     (the manual-run / test path with no taskset to inject it)."""
+
+    live_log_path: str = ""
+    """Live-monitoring tap (a): when set, each `run` mirrors its training-log tail to THIS box path every
+    poll, so an operator can `modal container exec <box> -- tail -F <path>` to watch a run in flight (the
+    full append-only log is always at `runs/<run_id>/log.txt`). Box-side — the colocated tool writes it on
+    the GPU box, not the host. ``""`` disables it (the default, so unit / manual runs never touch the fs);
+    the taskset injects the real path, exactly like ``budget_seconds``."""
 
 
 class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
@@ -75,7 +82,7 @@ class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
         """Lazily create + start the on-box `SubprocessRuntime`, cached on `self` and reused across all
         `run` calls (so the box's `/tmp` inductor cache amortizes torch.compile to point #1 only).
 
-        A `@vf.tool` gets no runtime handle (PLAN §7), so we make one here. `SubprocessRuntime` is local
+        A `@vf.tool` gets no runtime handle, so we make one here. `SubprocessRuntime` is local
         (`is_local`, has `run_background`) — on the colocated GPU box it launches `torchrun` as a local
         subprocess that sees the GPU, the exact placement GPU-validated in Test 2. Tests inject a fake by
         pre-setting `self._runtime`, so this only builds the real runtime when none was provided.
@@ -142,6 +149,7 @@ class SpeedrunToolset(vf.Toolset[SpeedrunToolsetConfig, SpeedrunState]):
                 run_id=run_id,
                 timeout=self.config.run_timeout,
                 poll_interval=self.config.poll_interval,
+                log_path=self.config.live_log_path or None,  # tap (a): box-side live tail, if enabled
             )
         except Exception as e:  # noqa: BLE001 — an infra failure must return, not crash the server
             return f"ERROR: run failed to launch: {type(e).__name__}: {e}"

@@ -1,4 +1,4 @@
-"""Statistical verification gates for nanogpt-speedrun submissions (PLAN §6).
+"""Statistical verification gates for nanogpt-speedrun submissions.
 
 Self-contained pure-math module: no GPU, no network, no verifiers imports.
 The only dependency is ``torch`` (guaranteed present), used for the Student's-t
@@ -13,7 +13,7 @@ is nullified:
    wall-time agrees with the reported mean time (catches fabrication / smuggled
    state).
 
-:func:`verify_submission` combines both into a single verdict, mirroring PLAN §6:
+:func:`verify_submission` combines both into a single verdict:
 the headline score is the mean reported wall-time over the agent's own N, kept
 only if *both* gates pass, else ``None`` (nullified).
 
@@ -143,7 +143,7 @@ def _sample_std(xs: list[float]) -> float:
 
 
 # --------------------------------------------------------------------------- #
-# Gate 1 — one-sided loss t-test (PLAN §6 "Loss test")
+# Gate 1 — one-sided loss t-test ("Loss test")
 # --------------------------------------------------------------------------- #
 @dataclass
 class LossTestResult:
@@ -198,7 +198,7 @@ def loss_test(
     Edge cases
     ----------
     - ``n < min_n`` (includes empty/one-element): cannot pass — returns
-      ``insufficient_n=True, passed=False``. (Power floor per PLAN §6 "Min N".)
+      ``insufficient_n=True, passed=False``. (Power floor per "Min N".)
     - ``s == 0`` (all losses identical) with ``n >= min_n``: the t-statistic is
       undefined (division by zero). We treat it as a degenerate limit — if the
       common value is strictly below target, the evidence is unambiguous
@@ -248,7 +248,7 @@ def loss_test(
 
 
 # --------------------------------------------------------------------------- #
-# Gate 2 — spot-check gate (PLAN §6 "Spot-check gate", §2 "How verify works")
+# Gate 2 — spot-check gate ("Spot-check gate", "How verify works")
 # --------------------------------------------------------------------------- #
 @dataclass
 class SpotcheckResult:
@@ -332,7 +332,7 @@ def spotcheck_gate(
 
 
 # --------------------------------------------------------------------------- #
-# Combined verdict (PLAN §6: score = mean wall-time, conditional on both gates)
+# Combined verdict (score = mean wall-time, conditional on both gates)
 # --------------------------------------------------------------------------- #
 def verify_submission(
     reported_losses: list[float],
@@ -357,7 +357,7 @@ def verify_submission(
             "spotcheck": SpotcheckResult,
         }
 
-    Per PLAN §6 the headline score is the mean wall-time over the agent's own N
+    The headline score is the mean wall-time over the agent's own N
     (from the *submitted* artifact, not the re-run). It is set only if BOTH the
     loss test and the spot-check pass; otherwise the artifact is nullified and
     ``score`` is ``None``.
